@@ -1,0 +1,814 @@
+﻿
+
+===== database.py =====
+
+"""Acceso a datos en SQLite. Toda modificaciÃ³n se confirma al instante."""
+import re
+import sqlite3
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+from utils import DB_NAME, data_dir, redondear
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS productos (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    codigo      TEXT    NOT NULL DEFAULT '',
+    nombre      TEXT    NOT NULL,
+    categoria   TEXT    NOT NULL DEFAULT '',
+    precio      REAL    NOT NULL DEFAULT 0 CHECK (precio >= 0),
+    stock       INTEGER CHECK (stock IS NULL OR stock >= 0),       -- NULL = no se cuentan unidades
+    stock_min   INTEGER CHECK (stock_min IS NULL OR stock_min >= 0), -- NULL = umbral general
+    disponible  INTEGER NOT NULL DEFAULT 1,
+    nota        TEXT    NOT NULL DEFAULT '',
+    es_ejemplo  INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_codigo
+    ON productos (codigo COLLATE NOCASE) WHERE codigo <> '';
+CREATE TABLE IF NOT EXISTS ajustes (
+    clave TEXT PRIMARY KEY,
+    valor TEXT NOT NULL
+);
+"""
+
+MIGRACIONES = [
+    ("productos", "costo", "REAL NOT NULL DEFAULT 0"),
+]
+
+AJUSTES_INICIALES = {
+    "nombre_local": "Mi Local",
+    "moneda": "$",
+    "decimales": "0",
+    "umbral": "5",
+    "tema": "dark",
+}
+
+CAMPOS = ("codigo", "nombre", "categoria", "precio", "stock",
+          "stock_min", "disponible", "nota", "costo")
+
+# (codigo, nombre, categoria, precio, stock, stock_min, disponible, nota)
+EJEMPLOS = [
+    ("BEB001", "Gaseosa cola 2,25 L", "Bebidas", 3200, 24, 6, 1, ""),
+    ("BEB002", "Agua mineral 1,5 L", "Bebidas", 1300, 4, 6, 1, ""),
+    ("ALM001", "Yerba mate 1 kg", "AlmacÃ©n", 4800, 15, 5, 1, ""),
+    ("ALM002", "Fideos tirabuzÃ³n 500 g", "AlmacÃ©n", 1150, 30, 8, 1, ""),
+    ("ALM003", "Aceite de girasol 900 ml", "AlmacÃ©n", 2600, 0, 5, 1, ""),
+    ("LAC001", "Leche entera 1 L", "LÃ¡cteos", 1500, 3, 10, 1, ""),
+    ("LAC002", "Queso cremoso por kg", "LÃ¡cteos", 9800, None, None, 1, "Se vende al peso"),
+    ("LIM001", "Lavandina 1 L", "Limpieza", 1100, 12, 4, 1, ""),
+    ("LIM002", "Detergente 750 ml", "Limpieza", 1900, 9, 4, 0, "Pausado por el proveedor"),
+    ("GOL001", "Alfajor triple", "Golosinas", 900, 48, 12, 1, ""),
+]
+
+
+def estado(producto: dict, umbral: int) -> str:
+    """'sin' (rojo), 'bajo' (amarillo) u 'ok' (verde)."""
+    stock = producto["stock"]
+    if not producto["disponible"] or stock == 0:
+        return "sin"
+    minimo = producto["stock_min"] if producto["stock_min"] is not None else umbral
+    if stock is not None and stock <= minimo:
+        return "bajo"
+    return "ok"
+
+
+def _texto(valor) -> str:
+    return re.sub(r"[\x00-\x1f]+", " ", str(valor or "")).strip()
+
+
+class Database:
+    def __init__(self, ruta: Path | None = None):
+        self.ruta = Path(ruta) if ruta else data_dir() / DB_NAME
+        self.conn = sqlite3.connect(self.ruta, timeout=10)
+        self.conn.row_factory = sqlite3.Row
+        self._inicializar()
+
+    # ---------- inicializaciÃ³n ----------
+    def _inicializar(self) -> None:
+        self.conn.executescript(SCHEMA)
+        self._migrar()
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO ajustes VALUES (?, ?)",
+                AJUSTES_INICIALES.items(),
+            )
+            if self.ajuste("inicializado") != "1":  # los ejemplos se cargan una sola vez
+                for fila in EJEMPLOS:
+                    self._insertar(dict(zip(CAMPOS, fila)), ejemplo=True)
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO ajustes VALUES ('inicializado', '1')"
+                )
+
+    def _migrar(self) -> None:
+        """Agrega columnas nuevas sin perder datos. Es seguro llamarlo siempre."""
+        for tabla, columna, definicion in MIGRACIONES:
+            existentes = {f[1] for f in self.conn.execute(f"PRAGMA table_info({tabla})")}
+            if columna not in existentes:
+                self.conn.execute(
+                    f"ALTER TABLE {tabla} ADD COLUMN {columna} {definicion}"
+                )
+        self.conn.commit()
+
+    def cerrar(self) -> None:
+        self.conn.close()
+
+    # ---------- ajustes ----------
+    def ajuste(self, clave: str) -> str:
+        fila = self.conn.execute(
+            "SELECT valor FROM ajustes WHERE clave = ?", (clave,)
+        ).fetchone()
+        return fila[0] if fila else AJUSTES_INICIALES.get(clave, "")
+
+    def guardar_ajustes(self, **valores) -> None:
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO ajustes VALUES (?, ?)",
+                [(k, str(v)) for k, v in valores.items()],
+            )
+
+    @property
+    def umbral(self) -> int:
+        return int(self.ajuste("umbral"))
+
+    # ---------- consultas ----------
+    def productos(self) -> list[dict]:
+        return [dict(f) for f in self.conn.execute("SELECT * FROM productos ORDER BY nombre")]
+
+    def producto(self, pid: int) -> dict | None:
+        fila = self.conn.execute(
+            "SELECT * FROM productos WHERE id = ?", (pid,)
+        ).fetchone()
+        return dict(fila) if fila else None
+
+    def categorias(self) -> list[str]:
+        consulta = "SELECT DISTINCT categoria FROM productos WHERE categoria <> '' ORDER BY 1"
+        return [f[0] for f in self.conn.execute(consulta)]
+
+    def resumen(self) -> dict:
+        datos = {"total": 0, "ok": 0, "bajo": 0, "sin": 0,
+                 "valor": 0.0, "costo": 0.0, "con_costo": 0}
+        umbral = self.umbral
+        for p in self.productos():
+            datos["total"] += 1
+            datos[estado(p, umbral)] += 1
+            unidades = p["stock"] or 0
+            datos["valor"] += p["precio"] * unidades
+            if p["costo"]:
+                datos["costo"] += p["costo"] * unidades
+                datos["con_costo"] += 1
+        datos["ganancia_inventario"] = datos["valor"] - datos["costo"]
+        return datos
+
+    # ---------- altas y cambios ----------
+    @staticmethod
+    def _limpiar(datos: dict) -> dict:
+        limpio = {
+            "codigo": _texto(datos.get("codigo")),
+            "nombre": _texto(datos.get("nombre")),
+            "categoria": _texto(datos.get("categoria")),
+            "precio": redondear(datos.get("precio") or 0),
+            "costo": redondear(datos.get("costo") or 0),
+            "stock": datos.get("stock"),
+            "stock_min": datos.get("stock_min"),
+            "disponible": int(bool(datos.get("disponible", 1))),
+            "nota": _texto(datos.get("nota")),
+        }
+        if not limpio["nombre"]:
+            raise ValueError("El nombre es obligatorio")
+        if limpio["precio"] < 0:
+            raise ValueError("El precio no puede ser negativo")
+        if limpio["costo"] < 0:
+            raise ValueError("El costo no puede ser negativo")
+        return limpio
+
+    def _ejecutar(self, sql: str, parametros) -> sqlite3.Cursor:
+        try:
+            return self.conn.execute(sql, parametros)
+        except sqlite3.IntegrityError as error:
+            if "codigo" in str(error).lower():
+                raise ValueError("Ya existe un producto con ese cÃ³digo/SKU") from None
+            raise ValueError("Hay un valor fuera de rango") from None
+
+    def _insertar(self, datos: dict, ejemplo: bool = False) -> int:
+        d = self._limpiar(datos)
+        columnas = ", ".join(CAMPOS)
+        marcas = ", ".join("?" * (len(CAMPOS) + 1))
+        return self._ejecutar(
+            f"INSERT INTO productos ({columnas}, es_ejemplo) VALUES ({marcas})",
+            [d[c] for c in CAMPOS] + [int(ejemplo)],
+        ).lastrowid
+
+    def _aplicar_actualizacion(self, pid: int, datos: dict) -> None:
+        """ActualizaciÃ³n parcial: mezcla los campos nuevos con los actuales."""
+        actual = self.producto(pid)
+        if actual is None:
+            raise ValueError("El producto ya no existe")
+        d = self._limpiar({**actual, **datos})
+        asignaciones = ", ".join(f"{c} = ?" for c in CAMPOS)
+        self._ejecutar(
+            f"UPDATE productos SET {asignaciones}, es_ejemplo = 0 WHERE id = ?",
+            [d[c] for c in CAMPOS] + [pid],
+        )
+
+    def agregar(self, datos: dict) -> int:
+        with self.conn:
+            return self._insertar(datos)
+
+    def actualizar(self, pid: int, datos: dict) -> None:
+        """Cambios parciales: solo se aplican las claves presentes en `datos`."""
+        with self.conn:
+            self._aplicar_actualizacion(pid, datos)
+
+    def importar(self, nuevos: list[dict], cambios: list[tuple[int, dict]]) -> None:
+        """Todo o nada: si una fila falla, no se guarda ninguna."""
+        with self.conn:
+            for pid, datos in cambios:
+                self._aplicar_actualizacion(pid, datos)
+            for datos in nuevos:
+                self._insertar(datos)
+
+    def eliminar(self, pid: int) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM productos WHERE id = ?", (pid,))
+
+    def cambiar_stock(self, pid: int, delta: int) -> None:
+        p = self.producto(pid)
+        if p is None or (p["stock"] is None and delta < 0):
+            return
+        self.actualizar(pid, {"stock": max(0, (p["stock"] or 0) + delta)})
+
+    def cambiar_disponible(self, pid: int, disponible: bool) -> bool:
+        """Devuelve True si, al activarlo con stock 0, dejÃ³ de contar unidades."""
+        p = self.producto(pid)
+        if p is None:
+            return False
+        cambios = {"disponible": int(disponible)}
+        sin_conteo = disponible and p["stock"] == 0
+        if sin_conteo:
+            cambios["stock"] = None
+        self.actualizar(pid, cambios)
+        return sin_conteo
+
+    def aplicar_precios(self, cambios: list[tuple[int, float]]) -> None:
+        with self.conn:
+            self.conn.executemany(
+                "UPDATE productos SET precio = ?, es_ejemplo = 0 WHERE id = ?",
+                [(precio, pid) for pid, precio in cambios],
+            )
+
+    def cantidad_ejemplos(self) -> int:
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM productos WHERE es_ejemplo = 1"
+        ).fetchone()[0]
+
+    def vaciar_ejemplos(self) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM productos WHERE es_ejemplo = 1")
+
+    # ---------- copias de seguridad ----------
+    def crear_copia(self, etiqueta: str = "copia") -> Path:
+        carpeta = self.ruta.parent / "copias"
+        carpeta.mkdir(exist_ok=True)
+        destino = carpeta / f"{etiqueta}_{datetime.now():%Y%m%d_%H%M%S_%f}.db"
+        with closing(sqlite3.connect(destino)) as copia:
+            self.conn.backup(copia)
+        return destino
+
+    def restaurar_copia(self, origen: Path) -> Path:
+        """Valida el archivo, respalda el estado actual y reciÃ©n entonces restaura."""
+        try:
+            uri = Path(origen).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as fuente:
+                if fuente.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                    raise ValueError("La copia estÃ¡ daÃ±ada")
+                fuente.execute(
+                    f"SELECT {', '.join(CAMPOS)}, es_ejemplo FROM productos LIMIT 1"
+                )
+                fuente.execute("SELECT clave, valor FROM ajustes LIMIT 1")
+                previa = self.crear_copia("antes_de_restaurar")
+                fuente.backup(self.conn)
+        except sqlite3.Error:
+            raise ValueError("Ese archivo no es una copia vÃ¡lida de GestorLocal") from None
+        self._inicializar()
+        return previa
+
+
+===== main.py =====
+
+"""GestorLocal: productos, precios y disponibilidad para un local comercial."""
+import traceback
+from tkinter import messagebox
+
+from utils import registrar_error
+
+
+def main() -> None:
+    try:
+        from ui.app import App
+
+        App().mainloop()
+    except Exception:
+        ruta = registrar_error(traceback.format_exc())
+        messagebox.showerror(
+            "GestorLocal",
+            f"No se pudo iniciar la aplicaciÃ³n.\nEl detalle quedÃ³ guardado en:\n{ruta}",
+        )
+
+
+if __name__ == "__main__":
+    main()
+
+
+===== ui\app.py =====
+
+"""Ventana principal: barra lateral, navegaciÃ³n, teclado y tema."""
+import traceback
+
+import customtkinter as ctk
+
+from database import Database
+from ui import theme as T
+from ui.ajustes import AjustesPage
+from ui.carga import CargaPage
+from ui.importar import ImportarPage
+from ui.inicio import InicioPage
+from ui.productos import ProductosPage
+from ui.widgets import estilizar_tablas, toast
+from utils import registrar_error, resource_path
+
+SECCIONES = [
+    ("inicio", "ðŸ    Inicio / Resumen", InicioPage),
+    ("productos", "ðŸ“¦   Productos y Precios", ProductosPage),
+    ("carga", "âš¡   Carga RÃ¡pida", CargaPage),
+    ("importar", "ðŸ”   Importar / Exportar", ImportarPage),
+    ("ajustes", "âš™   Ajustes", AjustesPage),
+]
+
+
+class App(ctk.CTk):
+    def __init__(self):
+        super().__init__(fg_color=T.BG)
+        self.db = Database()
+        ctk.set_appearance_mode(self.db.ajuste("tema"))
+        estilizar_tablas()
+        self.title("GestorLocal")
+        self.geometry("1240x720")
+        self.minsize(1080, 600)
+        if self.tk.call("tk", "windowingsystem") == "win32":
+            self.after(100, lambda: self.state("zoomed"))
+        icono = resource_path("icono.ico")
+        if icono.exists() and self.tk.call("tk", "windowingsystem") == "win32":
+            self.iconbitmap(str(icono))
+
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self._armar_barra()
+        self.paginas, self.actual = {}, None
+
+        for tecla in ("<Return>", "<KP_Enter>", "<Control-s>", "<Control-S>"):
+            self.bind(tecla, self._enviar)
+        self.bind("<Control-f>", lambda _e: self.ir("productos", buscar=True))
+        self.protocol("WM_DELETE_WINDOW", self._salir)
+        self.ir("inicio")
+
+    def _armar_barra(self):
+        barra = ctk.CTkFrame(self, width=210, corner_radius=0, fg_color=T.SIDEBAR)
+        barra.grid(row=0, column=0, sticky="nsw")
+        barra.pack_propagate(False)
+        self.titulo_local = ctk.CTkLabel(barra, text="", font=T.font(18, True), text_color=T.TEXT,
+                                         wraplength=180, justify="left", anchor="w")
+        self.titulo_local.pack(fill="x", padx=18, pady=(24, 20))
+        self.botones = {}
+        for clave, texto, _ in SECCIONES:
+            boton = ctk.CTkButton(barra, text=texto, anchor="w", height=42, corner_radius=8,
+                                  font=T.font(13), fg_color="transparent", hover_color=T.HOVER,
+                                  text_color=T.TEXT, command=lambda c=clave: self.ir(c))
+            boton.pack(fill="x", padx=10, pady=2)
+            self.botones[clave] = boton
+        self.switch_tema = ctk.CTkSwitch(barra, text="Modo oscuro", font=T.font(12),
+                                         text_color=T.TEXT, progress_color=T.ACCENT,
+                                         command=lambda: self.cambiar_tema(
+                                             "dark" if self.switch_tema.get() else "light"))
+        self.switch_tema.pack(side="bottom", anchor="w", padx=18, pady=20)
+        if self.db.ajuste("tema") == "dark":
+            self.switch_tema.select()
+        self.actualizar_nombre()
+
+    def actualizar_nombre(self):
+        self.titulo_local.configure(text=self.db.ajuste("nombre_local"))
+
+    def cambiar_tema(self, tema: str):
+        self.db.guardar_ajustes(tema=tema)
+        ctk.set_appearance_mode(tema)
+        estilizar_tablas()
+        self.switch_tema.select() if tema == "dark" else self.switch_tema.deselect()
+        if self.actual == "ajustes":
+            self.paginas["ajustes"].refresh()
+
+    def ir(self, clave: str, buscar: bool = False):
+        if clave not in self.paginas:
+            clase = next(c for k, _, c in SECCIONES if k == clave)
+            self.paginas[clave] = clase(self, self)
+        if self.actual:
+            self.paginas[self.actual].grid_forget()
+        self.actual = clave
+        pagina = self.paginas[clave]
+        pagina.grid(row=0, column=1, sticky="nsew", padx=22, pady=18)
+        for nombre, boton in self.botones.items():
+            activo = nombre == clave
+            boton.configure(fg_color=T.ACCENT if activo else "transparent",
+                            text_color="#FFFFFF" if activo else T.TEXT,
+                            hover_color=T.ACCENT_HOVER if activo else T.HOVER)
+        self.focus_set()
+        pagina.refresh()
+        if buscar:
+            self.after(50, pagina.busqueda.focus_set)
+
+    def _enviar(self, event):
+        """Enter / Ctrl+S: lo resuelve la pantalla visible."""
+        if event.widget.winfo_toplevel() is not self:
+            return
+        enviar = getattr(self.paginas.get(self.actual), "on_submit", None)
+        if enviar:
+            enviar(event)
+
+    def report_callback_exception(self, tipo, valor, tb):
+        registrar_error("".join(traceback.format_exception(tipo, valor, tb)))
+        toast(self, f"OcurriÃ³ un error: {valor}", "error")
+
+    def _salir(self):
+        self.db.cerrar()
+        self.destroy()
+
+
+===== ui\productos.py =====
+
+"""CatÃ¡logo: bÃºsqueda, filtros, orden y controles rÃ¡pidos por fila."""
+import customtkinter as ctk
+
+from database import estado
+from ui import theme as T
+from ui.dialogs import PriceDialog, ProductDialog
+from ui.widgets import (Badge, button, confirm, entry, label, option_menu, segmented, toast)
+from utils import formato_moneda, normalizar, recortar
+
+POR_PAGINA = 20  # las filas se crean una vez y se reutilizan: asÃ­ la lista no se traba
+
+# (tÃ­tulo, ancho mÃ­nimo, peso)
+COLUMNAS = [("CÃ³digo", 70, 0), ("Nombre", 170, 1), ("CategorÃ­a", 90, 0),
+            ("Precio", 90, 0), ("Costo", 90, 0), ("Margen", 80, 0),
+            ("Stock", 112, 0), ("Estado", 102, 0), ("Venta", 52, 0), ("Acciones", 112, 0)]
+
+FILTROS = {"Todos": None, "Disponibles": "ok", "Stock bajo": "bajo", "Sin stock": "sin"}
+ORDENES = {
+    "Nombre (A-Z)": (lambda p: normalizar(p["nombre"]), False),
+    "Menor precio": (lambda p: p["precio"], False),
+    "Mayor precio": (lambda p: p["precio"], True),
+    "Menor stock": (lambda p: (p["stock"] is None, p["stock"] or 0), False),
+    "Mayor stock": (lambda p: -1 if p["stock"] is None else p["stock"], True),
+}
+
+
+def configurar_columnas(marco):
+    for n, (_, ancho, peso) in enumerate(COLUMNAS):
+        marco.grid_columnconfigure(n, minsize=ancho, weight=peso)
+
+
+class Fila(ctk.CTkFrame):
+    def __init__(self, master, pagina):
+        super().__init__(master, fg_color=T.CARD, corner_radius=8, height=48)
+        self.pagina, self.pid = pagina, None
+        configurar_columnas(self)
+        self.codigo = label(self, size=12, muted=True, width=64)
+        self.nombre = label(self, size=14, width=160)
+        self.categoria = label(self, size=12, muted=True, width=84)
+        self.precio = label(self, size=14, bold=True, width=84)
+        self.costo = label(self, size=12, muted=True, width=84)
+        self.margen = label(self, size=12, width=74)
+        for n, widget in enumerate((self.codigo, self.nombre, self.categoria,
+                                    self.precio, self.costo, self.margen)):
+            widget.grid(row=0, column=n, sticky="w", padx=(10 if n == 0 else 0, 0), pady=9)
+
+        stock = ctk.CTkFrame(self, fg_color="transparent")
+        stock.grid(row=0, column=6)
+        self.menos = self._mini(stock, "âˆ’", lambda: pagina.sumar(self, -1))
+        self.menos.pack(side="left")
+        self.cantidad = label(stock, size=14, bold=True, width=46, anchor="center")
+        self.cantidad.pack(side="left")
+        self._mini(stock, "+", lambda: pagina.sumar(self, 1)).pack(side="left")
+
+        self.badge = Badge(self)
+        self.badge.grid(row=0, column=7)
+        self.switch = ctk.CTkSwitch(self, text="", width=40, progress_color="#22C55E",
+                                    command=lambda: pagina.alternar(self))
+        self.switch.grid(row=0, column=8)
+
+        acciones = ctk.CTkFrame(self, fg_color="transparent")
+        acciones.grid(row=0, column=9, padx=(0, 6))
+        self._mini(acciones, "âœ", lambda: pagina.editar(self.pid)).pack(side="left", padx=2)
+        self._mini(acciones, "+", lambda: pagina.duplicar(self.pid)).pack(side="left", padx=2)
+        self._mini(acciones, "ðŸ—‘", lambda: pagina.eliminar(self.pid)).pack(side="left", padx=2)
+
+    @staticmethod
+    def _mini(master, texto, comando):
+        return button(master, texto, comando, "ghost", width=30, height=30, font=T.font(14))
+
+    def mostrar(self, p: dict, umbral: int, simbolo: str, decimales: int):
+        self.pid = p["id"]
+        self.codigo.configure(text=recortar(p["codigo"], 9))
+        self.nombre.configure(text=recortar(p["nombre"], 30))
+        self.categoria.configure(text=recortar(p["categoria"], 11))
+        self.precio.configure(text=formato_moneda(p["precio"], simbolo, decimales))
+        costo = p.get("costo") or 0
+        self.costo.configure(text=formato_moneda(costo, simbolo, decimales) if costo else "â€”")
+        if not costo:
+            self.margen.configure(text="â€”", text_color=T.MUTED)
+        else:
+            ganancia = p["precio"] - costo
+            pct = (ganancia / costo) * 100
+            color = T.ESTADOS["sin"][2] if ganancia < 0 else T.TEXT
+            self.margen.configure(text=f"{pct:+.0f}%", text_color=color)
+        self.cantidad.configure(text="â€”" if p["stock"] is None else str(p["stock"]))
+        self.menos.configure(state="disabled" if not p["stock"] else "normal")
+        situacion = estado(p, umbral)
+        self.badge.set(situacion)
+        self.switch.select() if situacion != "sin" else self.switch.deselect()
+
+
+class ProductosPage(ctk.CTkFrame):
+    TODAS = "Todas las categorÃ­as"
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app, self.pagina_actual, self.resultado, self._espera = app, 0, [], None
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(4, weight=1)
+
+        cabecera = ctk.CTkFrame(self, fg_color="transparent")
+        cabecera.grid(row=0, column=0, sticky="ew")
+        label(cabecera, "Productos y precios", size=24, bold=True).pack(side="left")
+        button(cabecera, "ï¼‹ Nuevo producto",
+               lambda: ProductDialog(app, self.refresh)).pack(side="right")
+        button(cabecera, "Ajustar precios %",
+               lambda: PriceDialog(app, self.refresh), "ghost").pack(side="right", padx=10)
+
+        self.busqueda = entry(self, "Buscar por nombre, cÃ³digo o categorÃ­a  (Ctrl+F)")
+        self.busqueda.grid(row=1, column=0, sticky="ew", pady=(12, 8))
+        self.busqueda.bind("<KeyRelease>", self._programar)
+
+        filtros = ctk.CTkFrame(self, fg_color="transparent")
+        filtros.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        self.filtro = segmented(filtros, list(FILTROS), lambda _v: self.filtrar())
+        self.filtro.set("Todos")
+        self.filtro.pack(side="left")
+        self.orden = option_menu(filtros, list(ORDENES), lambda _v: self.filtrar(), width=150)
+        self.orden.pack(side="right")
+        self.categoria = option_menu(filtros, [self.TODAS], lambda _v: self.filtrar(), width=190)
+        self.categoria.pack(side="right", padx=10)
+
+        titulos = ctk.CTkFrame(self, fg_color="transparent")
+        titulos.grid(row=3, column=0, sticky="ew", padx=(6, 24))
+        configurar_columnas(titulos)
+        for n, (titulo, ancho, _) in enumerate(COLUMNAS):
+            centrado = n >= 4
+            label(titulos, titulo, size=12, muted=True, width=ancho - 8,
+                  anchor="center" if centrado else "w").grid(
+                row=0, column=n, sticky="" if centrado else "w", padx=(10 if n == 0 else 0, 0))
+
+        self.lista = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        self.lista.grid(row=4, column=0, sticky="nsew")
+        self.lista.grid_columnconfigure(0, weight=1)
+        self.filas = []
+        self.vacio = label(self.lista, "No hay productos con ese criterio.", muted=True, anchor="center")
+
+        pie = ctk.CTkFrame(self, fg_color="transparent")
+        pie.grid(row=5, column=0, sticky="ew", pady=(8, 0))
+        self.anterior = button(pie, "â€¹ Anterior", lambda: self._paginar(-1), "ghost", width=100)
+        self.anterior.pack(side="left")
+        self.siguiente = button(pie, "Siguiente â€º", lambda: self._paginar(1), "ghost", width=100)
+        self.siguiente.pack(side="right")
+        self.info = label(pie, muted=True, anchor="center")
+        self.info.pack(side="left", expand=True, fill="x")
+
+    def refresh(self):
+        """Relee categorÃ­as y datos, conservando la pÃ¡gina."""
+        categorias = [self.TODAS] + self.app.db.categorias()
+        self.categoria.configure(values=categorias)
+        if self.categoria.get() not in categorias:
+            self.categoria.set(self.TODAS)
+        self.filtrar(volver_al_inicio=False)
+
+    def _programar(self, _evento=None):
+        if self._espera:
+            self.after_cancel(self._espera)
+        self._espera = self.after(200, self.filtrar)
+
+    def filtrar(self, volver_al_inicio=True):
+        self._espera = None
+        umbral = self.app.db.umbral
+        texto = normalizar(self.busqueda.get())
+        buscado = FILTROS[self.filtro.get()]
+        categoria = self.categoria.get()
+        lista = [
+            p for p in self.app.db.productos()
+            if (not buscado or estado(p, umbral) == buscado)
+            and (categoria == self.TODAS or p["categoria"] == categoria)
+            and all(t in normalizar(f"{p['nombre']} {p['codigo']} {p['categoria']}") for t in texto.split())
+        ]
+        clave, inverso = ORDENES[self.orden.get()]
+        self.resultado = sorted(lista, key=clave, reverse=inverso)
+        if volver_al_inicio:
+            self.pagina_actual = 0
+        self._dibujar()
+
+    def _paginar(self, paso):
+        self.pagina_actual += paso
+        self._dibujar()
+        self.lista._parent_canvas.yview_moveto(0)
+
+    def _dibujar(self):
+        total = len(self.resultado)
+        paginas = max(1, -(-total // POR_PAGINA))
+        self.pagina_actual = min(max(self.pagina_actual, 0), paginas - 1)
+        inicio = self.pagina_actual * POR_PAGINA
+        visibles = self.resultado[inicio:inicio + POR_PAGINA]
+        datos = self._formato()
+        while len(self.filas) < len(visibles):
+            self.filas.append(Fila(self.lista, self))
+        for n, fila in enumerate(self.filas):
+            if n < len(visibles):
+                fila.mostrar(visibles[n], *datos)
+                fila.grid(row=n, column=0, sticky="ew", pady=3, padx=(0, 4))
+            else:
+                fila.grid_forget()
+        if visibles:
+            self.vacio.grid_forget()
+        else:
+            self.vacio.grid(row=0, column=0, pady=40)
+        self.info.configure(text=f"PÃ¡gina {self.pagina_actual + 1} de {paginas}  ({total} productos)")
+        self.anterior.configure(state="normal" if self.pagina_actual else "disabled")
+        self.siguiente.configure(state="normal" if self.pagina_actual < paginas - 1 else "disabled")
+
+    def _formato(self):
+        db = self.app.db
+        return db.umbral, db.ajuste("moneda"), int(db.ajuste("decimales"))
+
+    def _actualizar_fila(self, fila):
+        # Solo se redibuja esa fila: no salta de lugar mientras se toca + o âˆ’.
+        p = self.app.db.producto(fila.pid)
+        if p:
+            fila.mostrar(p, *self._formato())
+
+    def sumar(self, fila, delta):
+        self.app.db.cambiar_stock(fila.pid, delta)
+        self._actualizar_fila(fila)
+
+    def alternar(self, fila):
+        if self.app.db.cambiar_disponible(fila.pid, bool(fila.switch.get())):
+            toast(self.app, "Disponible sin contar unidades (usÃ¡ + para volver a contar)")
+        self._actualizar_fila(fila)
+
+    def editar(self, pid):
+        ProductDialog(self.app, self.refresh, pid=pid)
+
+    def duplicar(self, pid):
+        base = self.app.db.producto(pid)
+        base.update(nombre=f"{base['nombre']} (copia)", codigo="")
+        ProductDialog(self.app, self.refresh, base=base)
+
+    def eliminar(self, pid):
+        p = self.app.db.producto(pid)
+        if p and confirm(self.app, "Eliminar producto",
+                         f"Â¿Eliminar Â«{p['nombre']}Â»? No se puede deshacer.", "Eliminar", True):
+            self.app.db.eliminar(pid)
+            toast(self.app, "Producto eliminado")
+            self.refresh()
+
+
+===== ui\ajustes.py =====
+
+"""Datos del local, apariencia, respaldo y ejemplos."""
+import os
+from pathlib import Path
+from tkinter import filedialog
+
+import customtkinter as ctk
+
+from ui.importar import exportar_con_dialogo
+from ui.widgets import button, card, confirm, entry, info, label, segmented, toast
+from utils import parse_entero
+
+DECIMALES = {"Sin decimales": "0", "2 decimales": "2"}
+TEMAS = {"Oscuro": "dark", "Claro": "light"}
+
+
+class AjustesPage(ctk.CTkFrame):
+    def __init__(self, master, app):
+        super().__init__(master, fg_color="transparent")
+        self.app = app
+        label(self, "Ajustes", size=24, bold=True).pack(anchor="w", pady=(0, 12))
+        zona = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        zona.pack(fill="both", expand=True)
+
+        local = self._seccion(zona, "Datos del local")
+        local.grid_columnconfigure(1, weight=1)
+        self.nombre = entry(local, width=320)
+        self.moneda = entry(local, width=100)
+        self.decimales = segmented(local, list(DECIMALES))
+        self.umbral = entry(local, width=100)
+        for n, (titulo, widget) in enumerate([
+                ("Nombre del local", self.nombre), ("SÃ­mbolo de moneda", self.moneda),
+                ("Formato de precios", self.decimales), ("Stock bajo cuando quedan (o menos)", self.umbral)]):
+            label(local, titulo).grid(row=n, column=0, sticky="w", pady=5, padx=(0, 20))
+            widget.grid(row=n, column=1, sticky="w", pady=5)
+        button(local, "Guardar ajustes", self.guardar).grid(row=4, column=1, sticky="w", pady=(10, 0))
+
+        apariencia = self._seccion(zona, "Apariencia")
+        self.tema = segmented(apariencia, list(TEMAS), lambda v: app.cambiar_tema(TEMAS[v]))
+        self.tema.pack(anchor="w")
+
+        respaldo = self._seccion(zona, "Respaldo y exportaciÃ³n")
+        botones = ctk.CTkFrame(respaldo, fg_color="transparent")
+        botones.pack(anchor="w")
+        for texto, comando, estilo in [
+                ("Crear copia de seguridad", self.copiar, "primary"),
+                ("Restaurar copia", self.restaurar, "ghost"),
+                ("Exportar a Excel", lambda: exportar_con_dialogo(app, ".xlsx"), "ghost"),
+                ("Exportar a CSV", lambda: exportar_con_dialogo(app, ".csv"), "ghost")]:
+            button(botones, texto, comando, estilo).pack(side="left", padx=(0, 10))
+        label(respaldo, f"Tus datos estÃ¡n en: {app.db.ruta}", size=12, muted=True,
+              wraplength=760, justify="left").pack(anchor="w", pady=(10, 6))
+        button(respaldo, "Abrir carpeta de datos", self.abrir_carpeta, "ghost").pack(anchor="w")
+
+        ejemplos = self._seccion(zona, "Productos de ejemplo")
+        self.vaciar_boton = button(ejemplos, "Vaciar ejemplos", self.vaciar, "danger")
+        self.vaciar_boton.pack(anchor="w")
+
+    @staticmethod
+    def _seccion(master, titulo):
+        caja = card(master)
+        caja.pack(fill="x", pady=(0, 12), padx=(0, 6))
+        label(caja, titulo, size=16, bold=True).pack(anchor="w", padx=18, pady=(14, 8))
+        cuerpo = ctk.CTkFrame(caja, fg_color="transparent")
+        cuerpo.pack(fill="x", padx=18, pady=(0, 16))
+        return cuerpo
+
+    def refresh(self):
+        db = self.app.db
+        for campo, clave in ((self.nombre, "nombre_local"), (self.moneda, "moneda"), (self.umbral, "umbral")):
+            campo.delete(0, "end")
+            campo.insert(0, db.ajuste(clave))
+        self.decimales.set(next(k for k, v in DECIMALES.items() if v == db.ajuste("decimales")))
+        self.tema.set(next(k for k, v in TEMAS.items() if v == db.ajuste("tema")))
+        self.vaciar_boton.configure(state="normal" if db.cantidad_ejemplos() else "disabled")
+
+    def guardar(self):
+        try:
+            umbral = parse_entero(self.umbral.get())
+        except ValueError:
+            toast(self.app, "El umbral debe ser un nÃºmero entero, 0 o mayor", "error")
+            return
+        self.app.db.guardar_ajustes(
+            nombre_local=self.nombre.get().strip() or "Mi Local",
+            moneda=self.moneda.get().strip() or "$",
+            decimales=DECIMALES[self.decimales.get()], umbral=umbral)
+        self.app.actualizar_nombre()
+        toast(self.app, "Ajustes guardados")
+
+    def on_submit(self, _evento):
+        self.guardar()
+
+    def copiar(self):
+        destino = self.app.db.crear_copia()
+        toast(self.app, f"Copia creada: copias/{destino.name}")
+
+    def restaurar(self):
+        ruta = filedialog.askopenfilename(
+            parent=self.app, initialdir=self.app.db.ruta.parent / "copias",
+            filetypes=[("Copia de GestorLocal", "*.db")])
+        if not ruta or not confirm(
+                self.app, "Restaurar copia",
+                "Los datos actuales se reemplazan por los de la copia.\n"
+                "Antes se guarda un respaldo de lo que tenÃ©s ahora.", "Restaurar", True):
+            return
+        try:
+            self.app.db.restaurar_copia(Path(ruta))
+        except ValueError as error:
+            info(self.app, "No se pudo restaurar", str(error))
+            return
+        self.app.actualizar_nombre()
+        self.app.cambiar_tema(self.app.db.ajuste("tema"))
+        self.refresh()
+        toast(self.app, "Copia restaurada")
+
+    def abrir_carpeta(self):
+        if hasattr(os, "startfile"):
+            os.startfile(self.app.db.ruta.parent)
+
+    def vaciar(self):
+        if confirm(self.app, "Vaciar ejemplos",
+                   "Se borran los productos de ejemplo que no hayas modificado.", "Vaciar", True):
+            self.app.db.vaciar_ejemplos()
+            self.refresh()
+            toast(self.app, "Ejemplos eliminados")
