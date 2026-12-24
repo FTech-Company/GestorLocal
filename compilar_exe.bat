@@ -24,7 +24,7 @@ if errorlevel 1 goto error
 echo [4/4] Compilando el ejecutable (puede tardar unos minutos)...
 set "ICONO="
 if exist "icono.ico" set ICONO=--icon "icono.ico" --add-data "icono.ico;."
-"%VPY%" -m PyInstaller --noconfirm --clean --onefile --windowed --collect-all customtkinter %ICONO% --name "GestorLocal" main.py
+"%VPY%" -m PyInstaller --noconfirm --clean --onefile --windowed --collect-all customtkinter --collect-all reportlab %ICONO% --name "GestorLocal" main.py
 if errorlevel 1 goto error
 
 echo.
@@ -54,3 +54,5 @@ echo Hubo un error. Revisa los mensajes de arriba.
 echo Si GestorLocal.exe esta abierto, cerralo y volve a intentar.
 pause
 exit /b 1
+
+reportlab
