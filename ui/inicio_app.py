@@ -1,8 +1,19 @@
 """Animación inicial (Splash) y asistente de configuración de primera vez."""
+from tkinter import TclError
+
 import customtkinter as ctk
 
 from ui import theme as T
-from ui.widgets import Modal, button, card, entry, label, option_menu, segmented
+from ui.widgets import (
+    Modal,
+    button,
+    card,
+    entry,
+    label,
+    option_menu,
+    segmented,
+    toast,
+)
 
 
 class SplashWindow(ctk.CTkToplevel):
@@ -12,12 +23,14 @@ class SplashWindow(ctk.CTkToplevel):
         super().__init__(master, fg_color=T.BG)
         self.al_terminar = al_terminar
         self._cerrado = False
+        self._after_id = None
         self._paso = 0
         self._total_pasos = 34
         self._alpha = 0.0
 
         self.overrideredirect(True)
         self.attributes("-topmost", True)
+        self.protocol("WM_DELETE_WINDOW", self._cerrar)
 
         ancho, alto = 460, 268
         self.update_idletasks()
@@ -80,17 +93,38 @@ class SplashWindow(ctk.CTkToplevel):
         for secuencia in ("<Button-1>", "<Escape>", "<Return>", "<space>"):
             self.bind(secuencia, lambda _e: self._cerrar())
 
-        self.lift()
-        self.focus_force()
+        try:
+            self.lift()
+            self.focus_force()
+        except TclError:
+            pass
         self._animar()
 
+    def _cancelar_timer(self):
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except TclError:
+                pass
+            self._after_id = None
+
+    def _programar(self, ms: int, fn):
+        self._cancelar_timer()
+        if self._cerrado:
+            return
+        try:
+            self._after_id = self.after(ms, fn)
+        except TclError:
+            self._after_id = None
+
     def _animar(self):
+        self._after_id = None
         if self._cerrado:
             return
         try:
             if not self.winfo_exists():
                 return
-        except Exception:
+        except TclError:
             return
 
         self._paso += 1
@@ -113,18 +147,24 @@ class SplashWindow(ctk.CTkToplevel):
             self.lbl_estado.configure(text="¡Listo!")
 
         if self._paso < self._total_pasos:
-            self.after(28, self._animar)
+            self._programar(28, self._animar)
         else:
-            self.after(140, self._fade_out)
+            self._programar(140, self._fade_out)
 
     def _fade_out(self):
+        self._after_id = None
         if self._cerrado:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except TclError:
             return
         if self._soporta_alpha and self._alpha > 0.15:
             self._alpha = max(0.0, self._alpha - 0.22)
             try:
                 self.attributes("-alpha", self._alpha)
-                self.after(20, self._fade_out)
+                self._programar(20, self._fade_out)
                 return
             except Exception:
                 pass
@@ -134,10 +174,19 @@ class SplashWindow(ctk.CTkToplevel):
         if self._cerrado:
             return
         self._cerrado = True
+        self._cancelar_timer()
+        cb = self.al_terminar
+        self.al_terminar = None
         try:
             self.destroy()
         finally:
-            self.al_terminar()
+            if callable(cb):
+                cb()
+
+    def destroy(self):
+        self._cerrado = True
+        self._cancelar_timer()
+        super().destroy()
 
 
 class AsistenteInicialDialog(Modal):
@@ -147,7 +196,9 @@ class AsistenteInicialDialog(Modal):
         super().__init__(app, "Configuración inicial — GestorLocal")
         self.app = app
         self.al_finalizar = al_finalizar
+        self._finalizado = False
         self.protocol("WM_DELETE_WINDOW", self._omitir)
+        self.bind("<Escape>", lambda _e: self._omitir())
 
         label(self, "Configuración inicial", size=20, bold=True).pack(
             anchor="w", padx=22, pady=(16, 2)
@@ -184,7 +235,8 @@ class AsistenteInicialDialog(Modal):
         c2.grid(row=0, column=1, sticky="ew", padx=6)
         label(c2, "Decimales", size=12, bold=True).pack(anchor="w")
         self.decimales = option_menu(c2, ["0", "2"], lambda _v: None)
-        self.decimales.set(app.db.ajuste("decimales") or "0")
+        dec_actual = str(app.db.ajuste("decimales") or "0")
+        self.decimales.set(dec_actual if dec_actual in ("0", "2") else "0")
         self.decimales.pack(fill="x", pady=(3, 0))
 
         c3 = ctk.CTkFrame(fila, fg_color="transparent")
@@ -252,46 +304,90 @@ class AsistenteInicialDialog(Modal):
         ).pack(side="right")
 
     def al_mostrar(self):
-        self.focus_force()
-        self.nombre.focus_set()
-        self.nombre.select_range(0, "end")
+        try:
+            self.focus_force()
+            self.nombre.focus_set()
+            self.nombre.select_range(0, "end")
+            self.nombre.icursor("end")
+        except TclError:
+            pass
 
     def _omitir(self):
-        self.app.db.guardar_ajustes(asistente_completado="1")
+        if self._finalizado:
+            return
+        self._finalizado = True
+        try:
+            self.app.db.guardar_ajustes(asistente_completado="1")
+        except Exception as err:
+            self._finalizado = False
+            toast(self, f"No se pudo guardar la configuración: {err}", "error")
+            return
+        cb = self.al_finalizar
+        self.al_finalizar = None
         self.destroy()
-        if self.al_finalizar:
-            self.al_finalizar()
+        if callable(cb):
+            cb()
 
     def _guardar(self):
+        if self._finalizado:
+            return
         nombre = self.nombre.get().strip() or "Mi Local"
         moneda = self.moneda.get().strip() or "$"
         decimales = self.decimales.get()
+        if decimales not in ("0", "2"):
+            decimales = "0"
+
+        umbral_raw = self.umbral.get().strip() or "5"
         try:
-            umbral = max(0, int(self.umbral.get().strip() or "5"))
+            umbral = int(umbral_raw)
         except ValueError:
-            umbral = 5
+            toast(self, "El umbral debe ser un número entero.", "error")
+            self.umbral.focus_set()
+            return
+        if umbral < 0:
+            toast(self, "El umbral no puede ser negativo.", "error")
+            self.umbral.focus_set()
+            return
+
         tema = "dark" if self.tema.get() == "Oscuro" else "light"
+        tema_anterior = self.app.db.ajuste("tema")
 
-        self.app.db.guardar_ajustes(
-            nombre_local=nombre,
-            moneda=moneda,
-            decimales=decimales,
-            umbral=str(umbral),
-            local_direccion=self.direccion.get().strip(),
-            local_telefono=self.telefono.get().strip(),
-            local_cuit=self.cuit.get().strip(),
-            ticket_pie=self.pie.get().strip() or "¡Gracias por su compra!",
-            tema=tema,
-            asistente_completado="1",
-        )
-        if self.chk_vaciar is not None and self.chk_vaciar.get():
-            self.app.db.vaciar_ejemplos()
+        try:
+            if self.chk_vaciar is not None and self.chk_vaciar.get():
+                self.app.db.vaciar_ejemplos()
+            self.app.db.guardar_ajustes(
+                nombre_local=nombre,
+                moneda=moneda,
+                decimales=decimales,
+                umbral=str(umbral),
+                local_direccion=self.direccion.get().strip(),
+                local_telefono=self.telefono.get().strip(),
+                local_cuit=self.cuit.get().strip(),
+                ticket_pie=self.pie.get().strip() or "¡Gracias por su compra!",
+                tema=tema,
+                asistente_completado="1",
+            )
+        except Exception as err:
+            toast(self, f"No se pudo guardar la configuración: {err}", "error")
+            return
 
-        self.app.actualizar_nombre()
-        self.app.cambiar_tema(tema)
-        pagina = self.app.paginas.get(self.app.actual)
-        if pagina is not None and hasattr(pagina, "refresh"):
-            pagina.refresh()
+        self._finalizado = True
+        cb = self.al_finalizar
+        self.al_finalizar = None
         self.destroy()
-        if self.al_finalizar:
-            self.al_finalizar()
+
+        if callable(getattr(self.app, "actualizar_nombre", None)):
+            self.app.actualizar_nombre()
+        if tema != tema_anterior and callable(getattr(self.app, "cambiar_tema", None)):
+            self.app.cambiar_tema(tema)
+
+        paginas = getattr(self.app, "paginas", {})
+        actual = getattr(self.app, "actual", None)
+        pagina = paginas.get(actual) if isinstance(paginas, dict) else None
+        if pagina is not None and hasattr(pagina, "refresh"):
+            try:
+                pagina.refresh()
+            except Exception:
+                pass
+        if callable(cb):
+            cb()

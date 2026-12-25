@@ -97,11 +97,16 @@ class HistorialPage(ctk.CTkFrame):
         self._mapa_productos = {}
         opciones = [self.TODOS]
         for item in self.app.db.productos_en_movimientos():
-            etiqueta = recortar(item["nombre"], 28)
+            base = recortar(item["nombre"], 28)
             if not item["activo"]:
-                etiqueta = f"{etiqueta} (elim.)"
+                base = f"{base} (elim.)"
+            etiqueta = base
             if etiqueta in self._mapa_productos:
-                etiqueta = f"{etiqueta} [#{item['id']}]"
+                etiqueta = f"{base} [#{item['id']}]"
+            contador = 2
+            while etiqueta in self._mapa_productos:
+                etiqueta = f"{base} [#{item['id']}-{contador}]"
+                contador += 1
             self._mapa_productos[etiqueta] = item["id"]
             opciones.append(etiqueta)
         self.producto.configure(values=opciones)
@@ -113,8 +118,10 @@ class HistorialPage(ctk.CTkFrame):
 
     def filtrar(self):
         self._espera = None
+        if not self.winfo_exists():
+            return
         pid = self._mapa_productos.get(self.producto.get())
-        tipo = FILTROS_TIPO[self.tipo.get()]
+        tipo = FILTROS_TIPO.get(self.tipo.get())
         texto = self.busqueda.get().strip()
         filas_db = self.app.db.movimientos(
             producto_id=pid, tipo=tipo, texto=texto, limite=LIMITE_MOVIMIENTOS
@@ -124,9 +131,9 @@ class HistorialPage(ctk.CTkFrame):
                 _formato_fecha(m["fecha"]),
                 m["producto_nombre"],
                 ETIQUETAS_TIPO.get(m["tipo"], m["tipo"].capitalize()),
-                m["valor_anterior"],
-                m["valor_nuevo"],
-                m["motivo"],
+                m["valor_anterior"] or "",
+                m["valor_nuevo"] or "",
+                m["motivo"] or "",
             )
             for m in filas_db
         ]
@@ -141,12 +148,22 @@ class HistorialPage(ctk.CTkFrame):
             texto_n = "movimiento" if len(filas) == 1 else "movimientos"
             self.info.configure(text=f"{len(filas)} {texto_n} encontrado{'s' if len(filas) != 1 else ''}.")
 
+    def destroy(self):
+        if self._espera is not None:
+            try:
+                self.after_cancel(self._espera)
+            except Exception:
+                pass
+            self._espera = None
+        super().destroy()
 
 class HistorialDialog(Modal):
     """Modal con los cambios registrados para un único producto."""
 
     def __init__(self, app, pid: int, nombre: str):
         super().__init__(app, f"Historial — {recortar(nombre, 42)}")
+        self.resizable(True, True)
+        self.minsize(720, 420)
         self.app, self.pid = app, pid
 
         cabecera = ctk.CTkFrame(self, fg_color="transparent")
@@ -171,7 +188,7 @@ class HistorialDialog(Modal):
         self._cargar()
 
     def _cargar(self):
-        tipo = FILTROS_TIPO[self.tipo.get()]
+        tipo = FILTROS_TIPO.get(self.tipo.get())
         filas_db = self.app.db.movimientos(
             producto_id=self.pid, tipo=tipo, limite=LIMITE_MOVIMIENTOS
         )
@@ -179,9 +196,9 @@ class HistorialDialog(Modal):
             (
                 _formato_fecha(m["fecha"]),
                 ETIQUETAS_TIPO.get(m["tipo"], m["tipo"].capitalize()),
-                m["valor_anterior"],
-                m["valor_nuevo"],
-                m["motivo"],
+                m["valor_anterior"] or "",
+                m["valor_nuevo"] or "",
+                m["motivo"] or "",
             )
             for m in filas_db
         ]

@@ -125,6 +125,15 @@ class Fila(ctk.CTkFrame):
 class ProductosPage(ctk.CTkFrame):
     TODAS = "Todas las categorías"
 
+    def nuevo(self):
+        self.app.con_dueno(
+            "crear un producto",
+            lambda: ProductDialog(self.app, self.refresh),
+        )
+
+    def editar_id(self, pid):
+        self.editar(pid)
+
     def __init__(self, master, app):
         super().__init__(master, fg_color="transparent")
         self.app, self.pagina_actual, self.resultado, self._espera = app, 0, [], None
@@ -201,6 +210,8 @@ class ProductosPage(ctk.CTkFrame):
         self._espera = self.after(200, self.filtrar)
 
     def _reenfocar_busqueda(self):
+        if not self.winfo_exists() or not self.busqueda.winfo_exists():
+            return
         self.busqueda.focus_set()
         self.busqueda.select_range(0, "end")
         self.busqueda.icursor("end")
@@ -217,9 +228,14 @@ class ProductosPage(ctk.CTkFrame):
             "disponible": 1,
             "nota": "",
         }
-        ProductDialog(self.app, lambda: self._despues_de_crear(codigo), base=base)
+        self.app.con_dueno(
+            "crear un producto",
+            lambda: ProductDialog(self.app, lambda: self._despues_de_crear(codigo), base=base),
+        )
 
     def _preguntar_crear(self, codigo: str, datos_online: dict | None = None):
+        if not self.winfo_exists():
+            return
         if datos_online:
             nom = datos_online.get("nombre", "")
             cat = datos_online.get("categoria", "")
@@ -278,8 +294,12 @@ class ProductosPage(ctk.CTkFrame):
                 self._dibujar()
                 vis_idx = idx % POR_PAGINA
                 total_vis = min(POR_PAGINA, len(self.resultado) - self.pagina_actual * POR_PAGINA)
-                if total_vis > 0:
-                    self.lista._parent_canvas.yview_moveto(vis_idx / total_vis)
+                if total_vis > 0 and hasattr(self.lista, "_parent_canvas"):
+                    try:
+                        self.lista.update_idletasks()
+                        self.lista._parent_canvas.yview_moveto(vis_idx / total_vis)
+                    except Exception:
+                        pass
             toast(self.app, f"Encontrado: {encontrado['nombre']}")
             self.after(20, self._reenfocar_busqueda)
             return "break"
@@ -308,6 +328,8 @@ class ProductosPage(ctk.CTkFrame):
 
     def filtrar(self, volver_al_inicio=True):
         self._espera = None
+        if not self.winfo_exists():
+            return
         umbral = self.app.db.umbral
         texto = normalizar(self.busqueda.get())
         buscado = FILTROS[self.filtro.get()]
@@ -381,7 +403,9 @@ class ProductosPage(ctk.CTkFrame):
         )
 
     def _aplicar_stock(self, fila, delta):
-        self.app.db.cambiar_stock(fila.pid, delta, motivo=f"Botón rápido ({delta:+d})")
+        res = self.app.db.cambiar_stock(fila.pid, delta, motivo=f"Botón rápido ({delta:+d})")
+        if res is False:
+            return
         self._actualizar_fila(fila)
 
     def alternar(self, fila):
@@ -424,8 +448,21 @@ class ProductosPage(ctk.CTkFrame):
 
     def _ejecutar_duplicar(self, pid):
         base = self.app.db.producto(pid)
+        if not base:
+            toast(self.app, "El producto ya no existe", "error")
+            self.refresh()
+            return
         base.update(nombre=f"{base['nombre']} (copia)", codigo="")
         ProductDialog(self.app, self.refresh, base=base)
+
+    def destroy(self):
+        if self._espera is not None:
+            try:
+                self.after_cancel(self._espera)
+            except Exception:
+                pass
+            self._espera = None
+        super().destroy()
 
     def eliminar(self, pid):
         self.app.con_dueno("eliminar un producto", lambda: self._ejecutar_eliminar(pid))

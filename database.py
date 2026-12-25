@@ -1,9 +1,10 @@
 """Acceso a datos en SQLite. Toda modificación se confirma al instante."""
+import math
 import re
 import shutil
 import sqlite3
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from utils import DB_NAME, data_dir, formato_moneda, normalizar, redondear
@@ -207,6 +208,22 @@ def normalizar_codigo(valor) -> str:
     return re.sub(r"[\x00-\x1f\x7f]+", "", str(valor or "")).replace("\u00a0", " ").strip()
 
 
+def _validar_entero_opcional(valor, nombre: str) -> int | None:
+    if valor is None or valor == "":
+        return None
+    if isinstance(valor, bool):
+        raise ValueError(f"{nombre} inválido")
+    if isinstance(valor, float) and (not math.isfinite(valor) or not valor.is_integer()):
+        raise ValueError(f"{nombre} debe ser un número entero")
+    try:
+        num = int(valor)
+    except (TypeError, ValueError):
+        raise ValueError(f"{nombre} debe ser un número entero") from None
+    if num < 0:
+        raise ValueError(f"{nombre} no puede ser negativo")
+    return num
+
+
 def etiqueta_promo(promo: dict, simbolo: str = "$", decimales: int = 0) -> str:
     """Descripción corta y legible de una promo o precio por cantidad."""
     tipo = promo.get("tipo")
@@ -303,11 +320,17 @@ def _recortar_copias_auto(carpeta: Path, max_copias: int) -> None:
 class Database:
     def __init__(self, ruta: Path | None = None):
         self.ruta = Path(ruta) if ruta else data_dir() / DB_NAME
+        self._epoch = 0
         self.conn = sqlite3.connect(self.ruta, timeout=10)
         self.conn.row_factory = sqlite3.Row
+        self._configurar_pragma()
         self._inicializar()
 
     # ---------- inicialización ----------
+    def _configurar_pragma(self) -> None:
+        self.conn.execute("PRAGMA busy_timeout = 10000")
+        self.conn.execute("PRAGMA foreign_keys = ON")
+
     def _inicializar(self) -> None:
         self.conn.executescript(SCHEMA)
         self._migrar()
@@ -366,7 +389,10 @@ class Database:
 
     @property
     def umbral(self) -> int:
-        return int(self.ajuste("umbral"))
+        try:
+            return max(0, int(self.ajuste("umbral")))
+        except (TypeError, ValueError):
+            return int(AJUSTES_INICIALES["umbral"])
 
     # ---------- formateo interno para historial ----------
     def _fmt_precio(self, valor: float) -> str:
@@ -415,25 +441,50 @@ class Database:
         return [f[0] for f in self.conn.execute(consulta)]
 
     def resumen(self) -> dict:
-        datos = {"total": 0, "ok": 0, "bajo": 0, "sin": 0,
-                 "valor": 0.0, "costo": 0.0, "con_costo": 0}
         umbral = self.umbral
-        for p in self.productos():
-            datos["total"] += 1
-            datos[estado(p, umbral)] += 1
-            unidades = p["stock"] or 0
-            datos["valor"] += p["precio"] * unidades
-            if p["costo"]:
-                datos["costo"] += p["costo"] * unidades
-                datos["con_costo"] += 1
-        datos["ganancia_inventario"] = datos["valor"] - datos["costo"]
-        return datos
+        fila = self.conn.execute(
+            """SELECT
+                   COUNT(*) AS total,
+                   COALESCE(SUM(CASE WHEN disponible = 0 OR stock = 0 THEN 1 ELSE 0 END), 0) AS sin,
+                   COALESCE(SUM(CASE WHEN stock = 0 THEN 1 ELSE 0 END), 0) AS agotados,
+                   COALESCE(SUM(CASE WHEN disponible = 0 AND (stock IS NULL OR stock > 0) THEN 1 ELSE 0 END), 0) AS pausados,
+                   COALESCE(SUM(CASE WHEN disponible <> 0 AND stock IS NOT NULL AND stock <> 0
+                                      AND stock <= COALESCE(stock_min, ?) THEN 1 ELSE 0 END), 0) AS bajo,
+                   COALESCE(SUM(CASE WHEN disponible <> 0
+                                      AND (stock IS NULL OR stock > COALESCE(stock_min, ?)) THEN 1 ELSE 0 END), 0) AS ok,
+                   COALESCE(SUM(CASE WHEN disponible <> 0 AND stock IS NULL THEN 1 ELSE 0 END), 0) AS sin_conteo,
+                   COALESCE(SUM(CASE WHEN stock IS NOT NULL AND stock > 0 THEN stock ELSE 0 END), 0) AS unidades,
+                   COALESCE(SUM(precio * COALESCE(stock, 0)), 0.0) AS valor,
+                   COALESCE(SUM(CASE WHEN COALESCE(costo, 0) > 0
+                                      THEN precio * COALESCE(stock, 0) ELSE 0.0 END), 0.0) AS valor_con_costo,
+                   COALESCE(SUM(CASE WHEN COALESCE(costo, 0) > 0
+                                      THEN costo * COALESCE(stock, 0) ELSE 0.0 END), 0.0) AS costo,
+                   COALESCE(SUM(CASE WHEN COALESCE(costo, 0) > 0 THEN 1 ELSE 0 END), 0) AS con_costo
+               FROM productos""",
+            (umbral, umbral),
+        ).fetchone()
+        valor = float(fila["valor"])
+        valor_con_costo = float(fila["valor_con_costo"])
+        costo = float(fila["costo"])
+        return {
+            "total": int(fila["total"]),
+            "ok": int(fila["ok"]),
+            "bajo": int(fila["bajo"]),
+            "sin": int(fila["sin"]),
+            "agotados": int(fila["agotados"]),
+            "pausados": int(fila["pausados"]),
+            "sin_conteo": int(fila["sin_conteo"]),
+            "unidades": int(fila["unidades"]),
+            "valor": valor,
+            "valor_con_costo": valor_con_costo,
+            "costo": costo,
+            "con_costo": int(fila["con_costo"]),
+            "ganancia_inventario": valor_con_costo - costo,
+        }
 
     # ---------- reportes, inicio y exportación ----------
     def ventas_por_rango_dias(self, dias: int = 7) -> list[dict]:
         """Serie diaria continua de ventas activas para los últimos `dias` días."""
-        from datetime import timedelta
-
         n = max(1, int(dias))
         decimales = int(self.ajuste("decimales"))
         hoy = datetime.now().date()
@@ -465,8 +516,6 @@ class Database:
 
     def mas_vendidos(self, dias: int = 30, limite: int = 10) -> list[dict]:
         """Ranking de productos más vendidos en ventas activas."""
-        from datetime import timedelta
-
         decimales = int(self.ajuste("decimales"))
         params: list = []
         filtro = ""
@@ -506,8 +555,6 @@ class Database:
         self, dias: int = 30, limite: int = 15, solo_disponibles: bool = True
     ) -> list[dict]:
         """Productos sin ventas activas en los últimos `dias` días."""
-        from datetime import timedelta
-
         hoy = datetime.now().date()
         corte = (hoy - timedelta(days=max(1, int(dias)))).isoformat()
         filtro_disp = "AND p.disponible = 1" if solo_disponibles else ""
@@ -1015,15 +1062,21 @@ class Database:
             return [dict(f) for f in self.conn.execute(sql, params)]
         tokens = normalizar(texto).split()
         filas = []
-        for f in self.conn.execute(sql, params):
-            blob = normalizar(
-                f"{f['producto_nombre']} {f['tipo']} {f['valor_anterior']} "
-                f"{f['valor_nuevo']} {f['motivo']} {f['fecha']}"
-            )
-            if all(t in blob for t in tokens):
-                filas.append(dict(f))
-                if len(filas) >= limite:
-                    break
+        with closing(self.conn.execute(sql, params)) as cur:
+            for f in cur:
+                fecha_raw = f["fecha"] or ""
+                if len(fecha_raw) >= 10 and fecha_raw[4] == "-" and fecha_raw[7] == "-":
+                    fecha_vis = f"{fecha_raw[8:10]}/{fecha_raw[5:7]}/{fecha_raw[0:4]}"
+                else:
+                    fecha_vis = ""
+                blob = normalizar(
+                    f"{f['producto_nombre']} {f['tipo']} {f['valor_anterior']} "
+                    f"{f['valor_nuevo']} {f['motivo']} {fecha_raw} {fecha_vis}"
+                )
+                if all(t in blob for t in tokens):
+                    filas.append(dict(f))
+                    if len(filas) >= limite:
+                        break
         return filas
 
     def productos_en_movimientos(self) -> list[dict]:
@@ -1062,8 +1115,13 @@ class Database:
             raise ValueError("El carrito está vacío")
         simbolo = self.ajuste("moneda")
         decimales = int(self.ajuste("decimales"))
-        desc_val = float(descuento_valor or 0)
-        if desc_val < 0:
+        if descuento_tipo not in ("pct", "monto"):
+            raise ValueError("Tipo de descuento inválido")
+        try:
+            desc_val = float(descuento_valor or 0)
+        except (TypeError, ValueError):
+            raise ValueError("El descuento debe ser un número válido") from None
+        if not math.isfinite(desc_val) or desc_val < 0:
             raise ValueError("El descuento no puede ser negativo")
 
         agrupados: dict[int, int] = {}
@@ -1181,12 +1239,18 @@ class Database:
             total = 0.0
             for raw in legs_entrada:
                 m_pago = _texto(raw.get("medio_pago")) or "Efectivo"
-                m_base = redondear(float(raw.get("monto_base") or 0), decimales)
+                try:
+                    m_base_raw = float(raw.get("monto_base") or 0)
+                    r_pct = float(raw.get("recargo_pct") or 0) if m_pago == "Crédito" else 0.0
+                except (TypeError, ValueError):
+                    raise ValueError("Los montos y recargos de pago deben ser numéricos") from None
+                if not math.isfinite(m_base_raw) or not math.isfinite(r_pct):
+                    raise ValueError("Los montos y recargos de pago deben ser finitos")
+                m_base = redondear(m_base_raw, decimales)
                 if m_base < 0:
                     raise ValueError("El monto de cada medio de pago no puede ser negativo")
                 if base > 0 and m_base == 0:
                     raise ValueError("Cada medio de pago debe tener un monto mayor a 0")
-                r_pct = float(raw.get("recargo_pct") or 0) if m_pago == "Crédito" else 0.0
                 if r_pct < 0:
                     raise ValueError("El recargo no puede ser negativo")
                 c_n = max(1, int(raw.get("cuotas") or 1)) if m_pago == "Crédito" else 1
@@ -1206,7 +1270,7 @@ class Database:
                     "monto_cuota": m_cuota,
                 })
 
-            if suma_base != base:
+            if abs(suma_base - base) > 1e-6:
                 raise ValueError(
                     f"La suma de los pagos ({self._fmt_precio(suma_base)}) debe coincidir "
                     f"con el importe a cubrir ({self._fmt_precio(base)})"
@@ -1575,14 +1639,21 @@ class Database:
     # ---------- altas y cambios ----------
     @staticmethod
     def _limpiar(datos: dict) -> dict:
+        try:
+            precio_raw = float(datos.get("precio") or 0)
+            costo_raw = float(datos.get("costo") or 0)
+        except (TypeError, ValueError):
+            raise ValueError("El precio y el costo deben ser números válidos") from None
+        if not math.isfinite(precio_raw) or not math.isfinite(costo_raw):
+            raise ValueError("El precio y el costo deben ser números finitos")
         limpio = {
             "codigo": normalizar_codigo(datos.get("codigo")),
             "nombre": _texto(datos.get("nombre")),
             "categoria": _texto(datos.get("categoria")),
-            "precio": redondear(datos.get("precio") or 0),
-            "costo": redondear(datos.get("costo") or 0),
-            "stock": datos.get("stock"),
-            "stock_min": datos.get("stock_min"),
+            "precio": redondear(precio_raw),
+            "costo": redondear(costo_raw),
+            "stock": _validar_entero_opcional(datos.get("stock"), "El stock"),
+            "stock_min": _validar_entero_opcional(datos.get("stock_min"), "El stock mínimo"),
             "disponible": int(bool(datos.get("disponible", 1))),
             "nota": _texto(datos.get("nota")),
         }
@@ -1594,6 +1665,20 @@ class Database:
             raise ValueError("El costo no puede ser negativo")
         return limpio
 
+    def _validar_codigo_no_combo(self, codigo: str) -> None:
+        if not codigo:
+            return
+        fila = self.conn.execute(
+            "SELECT nombre FROM combos WHERE codigo = ? COLLATE NOCASE AND codigo <> ''",
+            (codigo,),
+        ).fetchone()
+        if fila is not None:
+            raise ValueError(f"Ese código ya pertenece al combo «{fila['nombre']}»")
+        clave = codigo.casefold()
+        for f in self.conn.execute("SELECT codigo, nombre FROM combos WHERE codigo <> ''"):
+            if normalizar_codigo(f["codigo"]).casefold() == clave:
+                raise ValueError(f"Ese código ya pertenece al combo «{f['nombre']}»")
+
     def _ejecutar(self, sql: str, parametros) -> sqlite3.Cursor:
         try:
             return self.conn.execute(sql, parametros)
@@ -1604,6 +1689,7 @@ class Database:
 
     def _insertar(self, datos: dict, ejemplo: bool = False, motivo: str = "Alta de producto") -> int:
         d = self._limpiar(datos)
+        self._validar_codigo_no_combo(d["codigo"])
         columnas = ", ".join(CAMPOS)
         marcas = ", ".join("?" * (len(CAMPOS) + 1))
         pid = self._ejecutar(
@@ -1626,6 +1712,8 @@ class Database:
         if actual is None:
             raise ValueError("El producto ya no existe")
         d = self._limpiar({**actual, **datos})
+        if d["codigo"] != normalizar_codigo(actual["codigo"]):
+            self._validar_codigo_no_combo(d["codigo"])
         asignaciones = ", ".join(f"{c} = ?" for c in CAMPOS)
         self._ejecutar(
             f"UPDATE productos SET {asignaciones}, es_ejemplo = 0 WHERE id = ?",
@@ -1720,26 +1808,32 @@ class Database:
             )
             self.conn.execute("DELETE FROM productos WHERE id = ?", (pid,))
 
-    def cambiar_stock(self, pid: int, delta: int, motivo: str = "") -> None:
-        p = self.producto(pid)
-        if p is None or (p["stock"] is None and delta < 0):
-            return
-        etiqueta = motivo or (f"Ajuste rápido ({delta:+d})" if delta else "Ajuste rápido")
-        self.actualizar(pid, {"stock": max(0, (p["stock"] or 0) + delta)}, motivo=etiqueta)
+    def cambiar_stock(self, pid: int, delta: int, motivo: str = "") -> bool:
+        with self.conn:
+            p = self.producto(pid)
+            if p is None or (p["stock"] is None and delta < 0):
+                return False
+            nuevo = max(0, (p["stock"] or 0) + delta)
+            if p["stock"] is not None and p["stock"] == nuevo:
+                return False
+            etiqueta = motivo or (f"Ajuste rápido ({delta:+d})" if delta else "Ajuste rápido")
+            self._aplicar_actualizacion(pid, {"stock": nuevo}, motivo=etiqueta)
+            return True
 
     def cambiar_disponible(
         self, pid: int, disponible: bool, motivo: str = "Switch de venta"
     ) -> bool:
         """Devuelve True si, al activarlo con stock 0, dejó de contar unidades."""
-        p = self.producto(pid)
-        if p is None:
-            return False
-        cambios = {"disponible": int(disponible)}
-        sin_conteo = disponible and p["stock"] == 0
-        if sin_conteo:
-            cambios["stock"] = None
-        self.actualizar(pid, cambios, motivo=motivo)
-        return sin_conteo
+        with self.conn:
+            p = self.producto(pid)
+            if p is None:
+                return False
+            cambios = {"disponible": int(disponible)}
+            sin_conteo = disponible and p["stock"] == 0
+            if sin_conteo:
+                cambios["stock"] = None
+            self._aplicar_actualizacion(pid, cambios, motivo=motivo)
+            return sin_conteo
 
     def aplicar_precios(
         self, cambios: list[tuple[int, float]], motivo: str = "Ajuste masivo %"
@@ -1829,6 +1923,8 @@ class Database:
                 if origen_path.resolve() != destino.resolve():
                     shutil.copy2(origen_path, destino)
             else:
+                if self.conn.in_transaction:
+                    self.conn.commit()
                 destino = carpeta / f"auto_{datetime.now():%Y%m%d_%H%M%S_%f}.db"
                 with closing(sqlite3.connect(destino)) as copia:
                     self.conn.backup(copia)
@@ -1892,5 +1988,7 @@ class Database:
                 self.conn.commit()
         except sqlite3.Error:
             raise ValueError("Ese archivo no es una copia válida de GestorLocal") from None
+        self._epoch += 1
+        self._configurar_pragma()
         self._inicializar()
         return previa

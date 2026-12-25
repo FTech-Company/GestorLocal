@@ -9,7 +9,7 @@ from ui import theme as T
 from ui.dialogs import ProductDialog
 from ui.form import ProductForm
 from ui.widgets import Tabla, button, card, confirm, entry, label, toast
-from utils import formato_moneda, normalizar, parse_entero, recortar
+from utils import formato_moneda, normalizar, parse_entero, recortar, reproducir_sonido
 
 try:
     from codigo_online import buscar_codigo_async
@@ -39,6 +39,14 @@ class CargaPage(ctk.CTkFrame):
         self._armar_uno(self.pestanas.add(self.UNO))
         self._armar_escaner(self.pestanas.add(self.ESCANER))
         self._armar_masivo(self.pestanas.add(self.MASIVO))
+
+    def _sonar(self, tipo: str = "ok"):
+        try:
+            activo = self.app.db.ajuste("sonido_escaneo") != "0"
+        except Exception:
+            activo = True
+        if activo:
+            reproducir_sonido(tipo)
 
     # ---------- uno por uno ----------
     def _armar_uno(self, tab):
@@ -155,6 +163,7 @@ class CargaPage(ctk.CTkFrame):
             if cantidad < 1:
                 raise ValueError
         except ValueError:
+            self._sonar("error")
             toast(self.app, "La cantidad debe ser un número entero mayor o igual a 1", "error")
             self.scan_cantidad.focus_set()
             self.scan_cantidad.select_range(0, "end")
@@ -184,6 +193,7 @@ class CargaPage(ctk.CTkFrame):
                 self.after(20, self.scan_codigo.focus_set)
                 return "break"
 
+            self._sonar("error")
             self.scan_estado_titulo.configure(
                 text=f"No encontrado: {codigo}", text_color=T.ESTADOS["sin"][2]
             )
@@ -201,6 +211,7 @@ class CargaPage(ctk.CTkFrame):
         self.app.db.cambiar_stock(
             p["id"], cantidad, motivo=f"Escaneo en Carga Rápida (+{cantidad})"
         )
+        self._sonar("ok")
         actualizado = self.app.db.producto(p["id"])
         nuevo_txt = "Sin conteo" if actualizado["stock"] is None else str(actualizado["stock"])
         self.unidades_sumadas += cantidad
@@ -231,6 +242,7 @@ class CargaPage(ctk.CTkFrame):
 
     def _al_recibir_online_escaner(self, codigo: str, hora: str, datos: dict | None):
         if datos and datos.get("nombre"):
+            self._sonar("ok")
             self._datos_online_encontrados = datos
             nom = datos.get("nombre", "")
             cat = datos.get("categoria", "")
@@ -246,6 +258,7 @@ class CargaPage(ctk.CTkFrame):
             self._agregar_fila_escaneo((hora, codigo, nom, "—", "—", "—", "Encontrado online"))
             toast(self.app, f"Encontrado en internet: {nom}")
         else:
+            self._sonar("error")
             self._datos_online_encontrados = None
             self.scan_estado_titulo.configure(
                 text=f"No encontrado: {codigo}", text_color=T.ESTADOS["sin"][2]

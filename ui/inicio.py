@@ -4,14 +4,15 @@ from datetime import date
 
 import customtkinter as ctk
 
+from database import estado
 from ui import theme as T
 from ui.widgets import button, entry, label, segmented
+from utils import normalizar
 
 try:
     from utils import formato_moneda as _formato_moneda_ext
 except Exception:
     _formato_moneda_ext = None
-
 
 # Paleta adaptativa (claro, oscuro) para alto contraste sin encandilar
 _BORDER = ("#E2E8F0", "#2A3140")
@@ -188,7 +189,7 @@ class _FilaAlerta(ctk.CTkFrame):
         self.acciones = ctk.CTkFrame(self, fg_color="transparent")
         self.acciones.grid(row=0, column=4, sticky="e", padx=(0, 10), pady=7)
 
-        ctk.CTkButton(
+        self.btn_menos = ctk.CTkButton(
             self.acciones,
             text="-",
             width=28,
@@ -199,7 +200,8 @@ class _FilaAlerta(ctk.CTkFrame):
             text_color=T.TEXT,
             font=T.font(12, True),
             command=lambda: self._on_stock(self.pid, -1),
-        ).pack(side="left", padx=(0, 4))
+        )
+        self.btn_menos.pack(side="left", padx=(0, 4))
 
         ctk.CTkButton(
             self.acciones,
@@ -268,7 +270,7 @@ class _FilaAlerta(ctk.CTkFrame):
         meta = "  ·  ".join(partes_meta) if partes_meta else "Requiere reposición"
 
         if stock <= 0:
-            estado_txt = "Agotado"
+            estado_txt = "Agotado" if disponible else "Pausado · Agot."
             color_txt = _ERR
             color_bg = _ERR_BG
             progreso = 0.0
@@ -307,6 +309,7 @@ class _FilaAlerta(ctk.CTkFrame):
         self.barra.configure(progress_color=color_txt)
         self.barra.set(progreso)
         self.lbl_precio.configure(text=precio_txt)
+        self.btn_menos.configure(state="disabled" if stock <= 0 else "normal")
 
         if es_vendedor:
             self.acciones.grid_remove()
@@ -471,7 +474,7 @@ class InicioPage(ctk.CTkFrame):
             ("total", "PRODUCTOS", T.ACCENT),
             ("disponibles", "DISPONIBLES", _OK),
             ("bajo", "STOCK BAJO", _WARN),
-            ("sin_stock", "SIN STOCK", _ERR),
+            ("sin_stock", "NO DISP. / SIN STOCK", _ERR),
         ]
 
         self.valores: dict[str, ctk.CTkLabel] = {}
@@ -778,17 +781,33 @@ class InicioPage(ctk.CTkFrame):
         p = getattr(self.app, "paginas", {})
         return p if isinstance(p, dict) else {}
 
+    def _claves_nav(self) -> set[str]:
+        claves = set(self._paginas().keys())
+        botones = getattr(self.app, "botones", None)
+        if isinstance(botones, dict):
+            claves.update(botones.keys())
+        return claves
+
     def _ir_si_existe(self, clave: str):
-        if clave in self._paginas() and hasattr(self.app, "ir"):
+        if clave in self._claves_nav() and hasattr(self.app, "ir"):
             self.app.ir(clave)
 
+    def _es_dueno(self) -> bool:
+        fn = getattr(self.app, "es_dueno", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                pass
+        return getattr(self.app, "perfil", "dueno") != "vendedor"
+
     def _actualizar_accesos(self):
-        paginas = self._paginas()
+        claves = self._claves_nav()
         mostrado_ventas = False
-        for clave, btn in self._botones_nav:
+        for _clave, btn in self._botones_nav:
             btn.pack_forget()
         for clave, btn in self._botones_nav:
-            if clave not in paginas:
+            if clave not in claves:
                 continue
             if clave == "ventas" and mostrado_ventas:
                 continue
@@ -796,37 +815,42 @@ class InicioPage(ctk.CTkFrame):
                 mostrado_ventas = True
             btn.pack(side="left", padx=(0, 6))
 
-        # Mostrar/ocultar botón Combos según páginas disponibles
-        if "combos" in paginas:
+        if "combos" in claves:
             self.btn_combos.configure(text="Combos")
-            self.btn_combos.pack(side="left", padx=(0, 6), before=self.btn_exportar)
-        elif "promos" in paginas:
+            if self.btn_exportar.winfo_manager():
+                self.btn_combos.pack(side="left", padx=(0, 6), before=self.btn_exportar)
+            else:
+                self.btn_combos.pack(side="left", padx=(0, 6))
+        elif "promos" in claves:
             self.btn_combos.configure(text="Promos")
-            self.btn_combos.pack(side="left", padx=(0, 6), before=self.btn_exportar)
+            if self.btn_exportar.winfo_manager():
+                self.btn_combos.pack(side="left", padx=(0, 6), before=self.btn_exportar)
+            else:
+                self.btn_combos.pack(side="left", padx=(0, 6))
         else:
             self.btn_combos.pack_forget()
 
     def _accion_nuevo_producto(self):
-        paginas = self._paginas()
-        if "productos" in paginas:
+        if "productos" in self._claves_nav():
             self._ir_si_existe("productos")
-            pag = paginas["productos"]
-            for metodo in ("nuevo", "abrir_nuevo", "crear", "agregar"):
-                fn = getattr(pag, metodo, None)
-                if callable(fn):
-                    try:
-                        fn()
-                    except Exception:
-                        pass
-                    return
+            pag = self._paginas().get("productos")
+            if pag is not None:
+                for metodo in ("nuevo", "abrir_nuevo", "crear", "agregar"):
+                    fn = getattr(pag, metodo, None)
+                    if callable(fn):
+                        try:
+                            fn()
+                        except Exception:
+                            pass
+                        return
         else:
             self._mostrar_toast("Módulo de productos no disponible", error=True)
 
     def _accion_combos(self):
-        paginas = self._paginas()
-        if "combos" in paginas:
+        claves = self._claves_nav()
+        if "combos" in claves:
             self._ir_si_existe("combos")
-        elif "promos" in paginas:
+        elif "promos" in claves:
             self._ir_si_existe("promos")
 
     def _accion_exportar(self):
@@ -837,12 +861,11 @@ class InicioPage(ctk.CTkFrame):
             except Exception:
                 pass
 
-        paginas = self._paginas()
-        if "importar" in paginas:
+        claves = self._claves_nav()
+        if "importar" in claves:
             self._ir_si_existe("importar")
             return
 
-        # Intento seguro sobre ui.importar.exportar_con_dialogo
         try:
             from ui.importar import exportar_con_dialogo
 
@@ -862,7 +885,7 @@ class InicioPage(ctk.CTkFrame):
                 else:
                     exportar_con_dialogo(self.app)
         except Exception:
-            if "ajustes" in paginas:
+            if "ajustes" in claves:
                 self._ir_si_existe("ajustes")
             else:
                 self._mostrar_toast("Abrí Importar/Exportar para bajar reportes", error=True)
@@ -870,11 +893,12 @@ class InicioPage(ctk.CTkFrame):
     def _on_editar_producto(self, pid, nombre: str):
         if pid is None:
             return
-        paginas = self._paginas()
-        if "productos" not in paginas:
+        if "productos" not in self._claves_nav():
             return
-        pag = paginas["productos"]
         self._ir_si_existe("productos")
+        pag = self._paginas().get("productos")
+        if pag is None:
+            return
 
         for metodo in ("editar_id", "editar_producto", "editar"):
             fn = getattr(pag, metodo, None)
@@ -887,8 +911,7 @@ class InicioPage(ctk.CTkFrame):
                 except Exception:
                     pass
 
-        # Respaldo: prellenar el buscador de la vista Productos
-        for attr in ("buscar", "buscar_entry", "entry_buscar"):
+        for attr in ("busqueda", "buscar", "buscar_entry", "entry_buscar"):
             widget = getattr(pag, attr, None)
             if widget is not None and hasattr(widget, "delete"):
                 try:
@@ -903,149 +926,33 @@ class InicioPage(ctk.CTkFrame):
     def _on_ajustar_stock(self, pid, delta: int):
         if pid is None:
             return
+        con_dueno = getattr(self.app, "con_dueno", None)
+        if callable(con_dueno):
+            con_dueno("modificar el stock", lambda: self._ejecutar_ajuste_stock(pid, delta))
+        else:
+            self._ejecutar_ajuste_stock(pid, delta)
+
+    def _ejecutar_ajuste_stock(self, pid, delta: int):
         db = self.app.db
-        actualizado = False
-
-        if hasattr(db, "cambiar_stock"):
-            try:
-                res = db.cambiar_stock(pid, delta)
-                actualizado = True if res is None else bool(res)
-            except ValueError:
-                # Respaldo ante el bug de validación parcial en database.py
-                actualizado = self._update_stock_directo(db, pid, delta)
-            except Exception:
-                actualizado = self._update_stock_directo(db, pid, delta)
-        else:
-            actualizado = self._update_stock_directo(db, pid, delta)
-
-        if actualizado:
-            signo = f"+{delta}" if delta > 0 else str(delta)
-            self._mostrar_toast(f"✓ Stock actualizado ({signo})")
-            self.refresh(forzar=True)
-        else:
-            self._mostrar_toast("No se pudo actualizar el stock", error=True)
-
-    def _update_stock_directo(self, db, pid, delta: int) -> bool:
-        conn = getattr(db, "conn", None)
-        if conn is None or "stock" not in self._cols_productos:
-            return False
-        try:
-            row = conn.execute(
-                "SELECT stock FROM productos WHERE id = ?", (pid,)
-            ).fetchone()
-            if row is None:
-                return False
-            actual = _a_float(row[0], 0.0)
-            nuevo = max(0, actual + delta)
-            if isinstance(actual, float) and not actual.is_integer():
-                nuevo_val = round(nuevo, 3)
-            else:
-                nuevo_val = int(round(nuevo))
-
-            if "actualizado" in self._cols_productos:
-                conn.execute(
-                    "UPDATE productos SET stock = ?, actualizado = datetime('now', 'localtime') WHERE id = ?",
-                    (nuevo_val, pid),
-                )
-            else:
-                conn.execute(
-                    "UPDATE productos SET stock = ? WHERE id = ?",
-                    (nuevo_val, pid),
-                )
-            conn.commit()
-            return True
-        except Exception:
-            return False
-
-    # ------------------------------------------------------------------
-    # Caché de esquema y lectura optimizada de datos
-    # ------------------------------------------------------------------
-
-    def _asegurar_schema(self, db):
-        conn = getattr(db, "conn", None)
-        if conn is None:
+        if not hasattr(db, "cambiar_stock"):
+            self._mostrar_toast("Función de stock no disponible", error=True)
             return
-        cid = id(conn)
-        if self._schema_conn_id == cid:
+        try:
+            res = db.cambiar_stock(pid, delta, motivo=f"Alerta Inicio ({delta:+d})")
+        except Exception as err:
+            self._mostrar_toast(f"No se pudo actualizar: {err}", error=True)
             return
 
-        self._schema_conn_id = cid
-        self._cols_productos = set()
-        self._meta_ventas = None
+        if res is False:
+            self._mostrar_toast("Sin cambios en el stock")
+            return
+        signo = f"+{delta}" if delta > 0 else str(delta)
+        self._mostrar_toast(f"✓ Stock actualizado ({signo})")
+        self.refresh(forzar=True)
 
-        try:
-            info = conn.execute("PRAGMA table_info(productos)").fetchall()
-            self._cols_productos = {str(r[1]) for r in info}
-        except Exception:
-            self._cols_productos = set()
-
-        # Auto-detección segura de tabla de ventas para el KPI del día
-        try:
-            tablas = {
-                str(r[0]).lower(): str(r[0])
-                for r in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            for cand in ("ventas", "tickets", "movimientos_venta"):
-                if cand not in tablas:
-                    continue
-                real = tablas[cand]
-                cols = {
-                    str(r[1]).lower(): str(r[1])
-                    for r in conn.execute(f"PRAGMA table_info({real})").fetchall()
-                }
-                col_total = next(
-                    (cols[k] for k in ("total", "monto", "importe") if k in cols),
-                    None,
-                )
-                col_fecha = next(
-                    (
-                        cols[k]
-                        for k in ("fecha", "creado", "created_at", "fecha_hora")
-                        if k in cols
-                    ),
-                    None,
-                )
-                if col_total and col_fecha:
-                    col_estado = cols.get("estado")
-                    col_anulada = cols.get("anulada") or cols.get("cancelada")
-                    self._meta_ventas = {
-                        "tabla": real,
-                        "total": col_total,
-                        "fecha": col_fecha,
-                        "estado": col_estado,
-                        "anulada": col_anulada,
-                    }
-                    break
-        except Exception:
-            self._meta_ventas = None
-
-    def _obtener_ventas_hoy(self, db):
-        if not self._meta_ventas:
-            return None
-        conn = getattr(db, "conn", None)
-        if conn is None:
-            return None
-        m = self._meta_ventas
-        hoy = date.today().isoformat()
-        conds = [f"{m['fecha']} LIKE ?"]
-        params: list = [f"{hoy}%"]
-        if m["estado"]:
-            conds.append(f"LOWER(COALESCE({m['estado']}, '')) NOT IN ('anulada', 'cancelada')")
-        if m["anulada"]:
-            conds.append(f"COALESCE({m['anulada']}, 0) = 0")
-        where = " AND ".join(conds)
-        try:
-            row = conn.execute(
-                f"SELECT COUNT(*), COALESCE(SUM({m['total']}), 0) FROM {m['tabla']} WHERE {where}",
-                params,
-            ).fetchone()
-            if row is not None:
-                return int(row[0] or 0), float(row[1] or 0.0)
-        except Exception:
-            return None
-        return None
+    # ------------------------------------------------------------------
+    # Lectura de datos alineada con database.py y Productos
+    # ------------------------------------------------------------------
 
     def _obtener_info_respaldos(self, db):
         for metodo in ("listar_copias_todas", "listar_copias"):
@@ -1059,60 +966,29 @@ class InicioPage(ctk.CTkFrame):
                     return None
         return None
 
-    def _cargar_datos(self, db):
-        self._asegurar_schema(db)
-
-        umbral_def = 5
+    def _cargar_datos(self, db, copias=None):
         try:
-            umbral_def = max(0, _a_int(db.ajuste("umbral"), 5))
+            umbral_def = max(0, _a_int(db.umbral, 5))
         except Exception:
-            pass
+            umbral_def = 5
 
-        resumen_ext = {}
-        if hasattr(db, "resumen"):
-            try:
-                res = db.resumen()
-                if isinstance(res, dict):
-                    resumen_ext = res
-            except Exception:
-                resumen_ext = {}
+        try:
+            res = db.resumen()
+            resumen_ext = res if isinstance(res, dict) else {}
+        except Exception:
+            resumen_ext = {}
 
-        conn = getattr(db, "conn", None)
-        sel = [
-            c
-            for c in (
-                "id",
-                "nombre",
-                "codigo",
-                "categoria",
-                "precio",
-                "costo",
-                "stock",
-                "stock_min",
-                "disponible",
-            )
-            if c in self._cols_productos
-        ]
+        try:
+            filas = db.productos()
+        except Exception:
+            filas = []
 
-        filas = []
-        if conn is not None and sel:
-            try:
-                where = (
-                    "WHERE COALESCE(eliminado, 0) = 0"
-                    if "eliminado" in self._cols_productos
-                    else ""
-                )
-                sql = f"SELECT {', '.join(sel)} FROM productos {where}"
-                for row in conn.execute(sql).fetchall():
-                    filas.append(dict(zip(sel, row)))
-            except Exception:
-                filas = []
-
-        total_calc = len(filas)
-        disp_calc = 0
+        ok_calc = 0
         bajo_calc = 0
         sin_calc = 0
-        salud_ok = 0
+        agotados_calc = 0
+        pausados_calc = 0
+        sin_conteo_calc = 0
         unidades = 0.0
         valor_venta = 0.0
         valor_costo = 0.0
@@ -1120,40 +996,54 @@ class InicioPage(ctk.CTkFrame):
         con_costo_cant = 0
         alertas: list[dict] = []
 
-        for p in filas:
-            stock = _a_float(p.get("stock"), 0.0)
+        for orig in filas:
+            p = dict(orig)
+            raw_stock = p.get("stock")
+            stock = None if raw_stock in (None, "") else _a_float(raw_stock, 0.0)
             raw_min = p.get("stock_min")
             stock_min = (
                 umbral_def
                 if raw_min in (None, "")
                 else _a_float(raw_min, umbral_def)
             )
-            raw_disp = p.get("disponible")
-            disponible = True if raw_disp is None else bool(raw_disp)
+            disponible = bool(p.get("disponible", 1))
             precio = _a_float(p.get("precio"), 0.0)
             costo = _a_float(p.get("costo"), 0.0)
 
+            sit = estado(
+                {
+                    "stock": stock,
+                    "stock_min": None if raw_min in (None, "") else stock_min,
+                    "disponible": int(disponible),
+                },
+                umbral_def,
+            )
+
             p["_min_efectivo"] = stock_min
             p["_disponible"] = disponible
+            p["_estado"] = sit
 
-            if disponible and stock > 0:
-                disp_calc += 1
-
-            if stock <= 0:
-                sin_calc += 1
-                p["_severidad"] = 0
-                alertas.append(p)
-            elif stock <= stock_min:
+            if sit == "ok":
+                ok_calc += 1
+                if stock is None:
+                    sin_conteo_calc += 1
+            elif sit == "bajo":
                 bajo_calc += 1
                 p["_severidad"] = 1
                 alertas.append(p)
             else:
-                salud_ok += 1
+                sin_calc += 1
+                if stock is not None and stock <= 0:
+                    agotados_calc += 1
+                    p["_severidad"] = 0
+                    alertas.append(p)
+                else:
+                    pausados_calc += 1
 
             if costo > 0:
                 con_costo_cant += 1
 
-            if stock > 0:
+            if stock is not None and stock > 0:
                 unidades += stock
                 valor_venta += precio * stock
                 if costo > 0:
@@ -1163,55 +1053,67 @@ class InicioPage(ctk.CTkFrame):
         alertas.sort(
             key=lambda x: (
                 x.get("_severidad", 1),
+                0 if not x.get("_disponible", True) else -1,
                 _a_float(x.get("stock"), 0.0),
-                str(x.get("nombre") or "").lower(),
+                normalizar(str(x.get("nombre") or "")),
             )
         )
 
-        ext_total = _num_valido(resumen_ext, "total", "productos")
-        ext_disp = _num_valido(resumen_ext, "disponibles", "activos")
-        ext_bajo = _num_valido(resumen_ext, "bajo", "stock_bajo", "bajos")
-        ext_sin = _num_valido(resumen_ext, "sin_stock", "agotados")
-        ext_valor = _num_valido(resumen_ext, "valor", "capital")
-        ext_costo = _num_valido(resumen_ext, "costo", "capital_costo", "valor_costo")
-        ext_ganancia = _num_valido(resumen_ext, "ganancia", "ganancia_potencial")
+        ext_total = _num_valido(resumen_ext, "total")
+        ext_ok = _num_valido(resumen_ext, "ok")
+        ext_bajo = _num_valido(resumen_ext, "bajo")
+        ext_sin = _num_valido(resumen_ext, "sin")
+        ext_agotados = _num_valido(resumen_ext, "agotados")
+        ext_pausados = _num_valido(resumen_ext, "pausados")
+        ext_sin_conteo = _num_valido(resumen_ext, "sin_conteo")
+        ext_unidades = _num_valido(resumen_ext, "unidades")
+        ext_valor = _num_valido(resumen_ext, "valor")
+        ext_costo = _num_valido(resumen_ext, "costo")
+        ext_valor_cc = _num_valido(resumen_ext, "valor_con_costo")
         ext_con_costo = _num_valido(resumen_ext, "con_costo")
 
         costo_final = valor_costo if ext_costo is None else ext_costo
         venta_final = valor_venta if ext_valor is None else ext_valor
-        ganancia_final = (
-            (venta_con_costo - valor_costo)
-            if ext_ganancia is None
-            else ext_ganancia
-        )
-        base_margen = venta_con_costo if ext_costo is None else (costo_final + ganancia_final)
-        margen_pct = (
-            (ganancia_final / costo_final * 100.0)
-            if costo_final > 0 and base_margen >= 0
-            else 0.0
-        )
+        if ext_valor_cc is not None:
+            ganancia_final = ext_valor_cc - costo_final
+        else:
+            ganancia_final = venta_con_costo - valor_costo
 
+        margen_pct = (ganancia_final / costo_final * 100.0) if costo_final > 0 else 0.0
         hay_costos = (
             con_costo_cant > 0
             or (ext_con_costo is not None and ext_con_costo > 0)
             or costo_final > 0
         )
 
+        ventas_hoy = None
+        if hasattr(db, "resumen_ventas"):
+            try:
+                rv = db.resumen_ventas("dia")
+                if isinstance(rv, dict):
+                    ventas_hoy = (int(rv.get("cantidad", 0)), float(rv.get("total", 0.0)))
+            except Exception:
+                ventas_hoy = None
+
+        ok_final = int(ext_ok) if ext_ok is not None else ok_calc
         datos = {
-            "total": int(ext_total) if ext_total is not None else total_calc,
-            "disponibles": int(ext_disp) if ext_disp is not None else disp_calc,
+            "total": int(ext_total) if ext_total is not None else len(filas),
+            "disponibles": ok_final,
             "bajo": int(ext_bajo) if ext_bajo is not None else bajo_calc,
             "sin_stock": int(ext_sin) if ext_sin is not None else sin_calc,
-            "salud_ok": salud_ok,
+            "agotados": int(ext_agotados) if ext_agotados is not None else agotados_calc,
+            "pausados": int(ext_pausados) if ext_pausados is not None else pausados_calc,
+            "sin_conteo": int(ext_sin_conteo) if ext_sin_conteo is not None else sin_conteo_calc,
+            "salud_ok": ok_final,
             "valor": venta_final,
             "costo": costo_final,
             "ganancia": ganancia_final,
             "margen_pct": margen_pct,
             "hay_costos": hay_costos,
-            "unidades": unidades,
+            "unidades": unidades if ext_unidades is None else ext_unidades,
             "con_costo": int(ext_con_costo) if ext_con_costo is not None else con_costo_cant,
-            "ventas_hoy": self._obtener_ventas_hoy(db),
-            "copias": self._obtener_info_respaldos(db),
+            "ventas_hoy": ventas_hoy,
+            "copias": self._obtener_info_respaldos(db) if copias is None else copias,
         }
         return datos, alertas
 
@@ -1224,6 +1126,16 @@ class InicioPage(ctk.CTkFrame):
             return
         db = self.app.db
         self._actualizar_accesos()
+
+        es_vendedor = not self._es_dueno()
+        modo_tema = "dark" if _es_oscuro() else "light"
+        copias = self._obtener_info_respaldos(db)
+        db_ver = getattr(db, "version", None)
+        hoy_iso = date.today().isoformat()
+
+        firma_rapida = (db_ver, hoy_iso, es_vendedor, modo_tema, copias)
+        if not forzar and db_ver is not None and firma_rapida == self._firma_estado:
+            return
 
         try:
             nombre_local = db.ajuste("nombre_local") or "Mi Local"
@@ -1238,48 +1150,9 @@ class InicioPage(ctk.CTkFrame):
         except Exception:
             decimales = 0
 
-        es_vendedor = getattr(self.app, "perfil", "dueno") == "vendedor"
-        modo_tema = "dark" if _es_oscuro() else "light"
+        datos, alertas = self._cargar_datos(db, copias=copias)
 
-        datos, alertas = self._cargar_datos(db)
-
-        firma_alertas = tuple(
-            (
-                p.get("id"),
-                p.get("nombre"),
-                p.get("codigo"),
-                p.get("categoria"),
-                p.get("stock"),
-                p.get("_min_efectivo"),
-                p.get("precio"),
-                p.get("_disponible"),
-            )
-            for p in alertas
-        )
-        firma = (
-            nombre_local,
-            moneda,
-            decimales,
-            es_vendedor,
-            modo_tema,
-            datos["total"],
-            datos["disponibles"],
-            datos["bajo"],
-            datos["sin_stock"],
-            round(datos["valor"], 2),
-            round(datos["costo"], 2),
-            round(datos["ganancia"], 2),
-            datos["hay_costos"],
-            round(datos["unidades"], 2),
-            datos["ventas_hoy"],
-            datos["copias"],
-            firma_alertas,
-        )
-
-        if not forzar and firma == self._firma_estado:
-            return
-
-        self._firma_estado = firma
+        self._firma_estado = firma_rapida if db_ver is not None else None
         self._moneda = moneda
         self._decimales = decimales
         self._es_vendedor = es_vendedor
@@ -1287,7 +1160,6 @@ class InicioPage(ctk.CTkFrame):
 
         self.titulo.configure(text=nombre_local)
 
-        # Badges opcionales en header (ventas hoy / respaldos)
         if datos["ventas_hoy"] is not None:
             cant_v, total_v = datos["ventas_hoy"]
             self.pill_ventas.configure(
@@ -1315,32 +1187,49 @@ class InicioPage(ctk.CTkFrame):
         else:
             self.pill_respaldo.pack_forget()
 
-        # Ocultar alta rápida si es perfil vendedor
         if es_vendedor:
             self.btn_nuevo.pack_forget()
         elif not self.btn_nuevo.winfo_manager():
-            self.btn_nuevo.pack(side="left", padx=(0, 8), before=self.btn_exportar)
+            ref = (
+                self.btn_combos
+                if self.btn_combos.winfo_manager()
+                else (self.btn_exportar if self.btn_exportar.winfo_manager() else None)
+            )
+            if ref is not None:
+                self.btn_nuevo.pack(side="left", padx=(0, 8), before=ref)
+            else:
+                self.btn_nuevo.pack(side="left", padx=(0, 8))
 
-        # KPIs principales
         total = max(0, datos["total"])
         pct = lambda n: f"{(n / total * 100):.0f}% del catálogo" if total > 0 else "Catálogo vacío"
 
+        sub_total = f"{_fmt_cant(datos['unidades'])} unidades en stock"
+        if datos["sin_conteo"] > 0:
+            sub_total = f"{sub_total} · {datos['sin_conteo']} sin conteo"
         self.valores["total"].configure(text=str(total))
-        self.subvalores["total"].configure(
-            text=f"{_fmt_cant(datos['unidades'])} unidades en stock"
-        )
+        self.subvalores["total"].configure(text=sub_total)
+
         self.valores["disponibles"].configure(text=str(datos["disponibles"]))
         self.subvalores["disponibles"].configure(text=pct(datos["disponibles"]))
+
         self.valores["bajo"].configure(text=str(datos["bajo"]))
         self.subvalores["bajo"].configure(
             text="Por debajo del mínimo" if datos["bajo"] > 0 else "Todo en orden"
         )
-        self.valores["sin_stock"].configure(text=str(datos["sin_stock"]))
-        self.subvalores["sin_stock"].configure(
-            text="Requieren reposición" if datos["sin_stock"] > 0 else "Sin agotados"
-        )
 
-        # Visibilidad dinámica de Capital al costo (grid_remove cuando no hay costos o es vendedor)
+        self.valores["sin_stock"].configure(text=str(datos["sin_stock"]))
+        ag, pa = datos["agotados"], datos["pausados"]
+        if ag or pa:
+            partes_sin = []
+            if ag:
+                partes_sin.append(f"{ag} agotado{'s' if ag != 1 else ''}")
+            if pa:
+                partes_sin.append(f"{pa} pausado{'s' if pa != 1 else ''}")
+            sub_sin = " · ".join(partes_sin)
+        else:
+            sub_sin = "Sin agotados"
+        self.subvalores["sin_stock"].configure(text=sub_sin)
+
         col_cap = len(self._definicion_kpi)
         if datos["hay_costos"] and not es_vendedor:
             self.tarjetas.grid_columnconfigure(col_cap, weight=2)
@@ -1350,7 +1239,7 @@ class InicioPage(ctk.CTkFrame):
             )
             gan_txt = _dinero(datos["ganancia"], moneda, decimales)
             self.capital_detalle.configure(
-                text=f"Ganancia potencial: {gan_txt} ({datos['margen_pct']:.1f}%)"
+                text=f"Ganancia potencial: {gan_txt} ({datos['margen_pct']:.1f}% s/costo)"
             )
             venta_txt = _dinero(datos["valor"], moneda, decimales)
             self.capital_extra.configure(
@@ -1360,7 +1249,6 @@ class InicioPage(ctk.CTkFrame):
             self.tarjetas.grid_columnconfigure(col_cap, weight=0)
             self.capital_card.grid_remove()
 
-        # Barra de salud del inventario
         self._salud_actual = (
             datos["salud_ok"],
             datos["bajo"],
@@ -1368,15 +1256,14 @@ class InicioPage(ctk.CTkFrame):
         )
         self.lbl_salud_leyenda.configure(
             text=(
-                f"● Óptimo: {datos['salud_ok']}   "
+                f"● Disponible: {datos['salud_ok']}   "
                 f"● Stock bajo: {datos['bajo']}   "
-                f"● Sin stock: {datos['sin_stock']}"
+                f"● No disp. / sin stock: {datos['sin_stock']}"
             )
         )
         self._barra_firma = None
         self._redibujar_barra_salud()
 
-        # Re-aplicar filtro y actualizar filas pooled
         self._aplicar_filtro()
 
     def _redibujar_barra_salud(self, _event=None):
@@ -1436,7 +1323,7 @@ class InicioPage(ctk.CTkFrame):
 
     def _aplicar_filtro(self):
         modo = self.filtro_seg.get()
-        texto = self.buscar_entry.get().strip().lower()
+        tokens = normalizar(self.buscar_entry.get()).split()
 
         filtradas = []
         for p in self._alertas_raw:
@@ -1445,11 +1332,11 @@ class InicioPage(ctk.CTkFrame):
                 continue
             if modo == "Stock bajo" and sev != 1:
                 continue
-            if texto:
-                nom = str(p.get("nombre") or "").lower()
-                cod = str(p.get("codigo") or "").lower()
-                cat = str(p.get("categoria") or "").lower()
-                if texto not in nom and texto not in cod and texto not in cat:
+            if tokens:
+                blob = normalizar(
+                    f"{p.get('nombre') or ''} {p.get('codigo') or ''} {p.get('categoria') or ''}"
+                )
+                if not all(t in blob for t in tokens):
                     continue
             filtradas.append(p)
 

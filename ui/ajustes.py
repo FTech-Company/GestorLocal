@@ -1,15 +1,17 @@
-"""Datos del local, apariencia, respaldo y ejemplos."""
+"""Datos del local, apariencia, sonido, respaldo, ejemplos y actualizaciones."""
 import os
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog
 
 import customtkinter as ctk
 
+import actualizador
 from database import MAX_COPIAS_AUTO
 from ui.importar import exportar_con_dialogo
 from ui.widgets import button, card, confirm, entry, info, label, option_menu, segmented, toast
-from utils import parse_entero
+from utils import APP_VERSION, GITHUB_RELEASES_URL, parse_entero, reproducir_sonido
 
 DECIMALES = {"Sin decimales": "0", "2 decimales": "2"}
 TEMAS = {"Oscuro": "dark", "Claro": "light"}
@@ -51,6 +53,7 @@ class AjustesPage(ctk.CTkFrame):
         super().__init__(master, fg_color="transparent")
         self.app = app
         self._mapa_copias: dict[str, Path] = {}
+        self._update_info: dict | None = None
         label(self, "Ajustes", size=24, bold=True).pack(anchor="w", pady=(0, 12))
         zona = ctk.CTkScrollableFrame(self, fg_color="transparent")
         zona.pack(fill="both", expand=True)
@@ -68,9 +71,28 @@ class AjustesPage(ctk.CTkFrame):
             widget.grid(row=n, column=1, sticky="w", pady=5)
         button(local, "Guardar ajustes", self.guardar).grid(row=4, column=1, sticky="w", pady=(10, 0))
 
-        apariencia = self._seccion(zona, "Apariencia")
-        self.tema = segmented(apariencia, list(TEMAS), lambda v: app.cambiar_tema(TEMAS[v]))
-        self.tema.pack(anchor="w")
+        apariencia = self._seccion(zona, "Apariencia y pantalla")
+        fila_ap = ctk.CTkFrame(apariencia, fg_color="transparent")
+        fila_ap.pack(anchor="w", fill="x")
+        self.tema = segmented(fila_ap, list(TEMAS), lambda v: app.cambiar_tema(TEMAS[v]))
+        self.tema.pack(side="left", padx=(0, 16))
+        button(
+            fila_ap, "Pantalla completa (F11)",
+            lambda: getattr(app, "_alternar_pantalla_completa", lambda _e=None: None)(),
+            "ghost",
+        ).pack(side="left")
+
+        sonido = self._seccion(zona, "Escáner y sonido")
+        fila_son = ctk.CTkFrame(sonido, fg_color="transparent")
+        fila_son.pack(anchor="w")
+        self.switch_sonido = ctk.CTkSwitch(
+            fila_son, text="Sonido al escanear (beep de confirmación y error)",
+            font=("Segoe UI", 13), command=self._guardar_sonido,
+        )
+        self.switch_sonido.pack(side="left", padx=(0, 16))
+        button(
+            fila_son, "Probar beep", lambda: reproducir_sonido("ok"), "ghost", width=110
+        ).pack(side="left")
 
         respaldo = self._seccion(zona, "Respaldo y exportación")
         botones = ctk.CTkFrame(respaldo, fg_color="transparent")
@@ -107,6 +129,28 @@ class AjustesPage(ctk.CTkFrame):
         self.vaciar_boton = button(ejemplos, "Vaciar ejemplos", self.vaciar, "danger")
         self.vaciar_boton.pack(anchor="w")
 
+        acerca = self._seccion(zona, "Versión y actualizaciones")
+        label(acerca, f"GestorLocal — Versión {APP_VERSION}", size=14, bold=True).pack(anchor="w")
+        self.lbl_estado_update = label(
+            acerca,
+            "Comprobá si hay una versión nueva disponible en GitHub.",
+            size=12, muted=True, wraplength=740, justify="left",
+        )
+        self.lbl_estado_update.pack(anchor="w", pady=(4, 10))
+        fila_upd = ctk.CTkFrame(acerca, fg_color="transparent")
+        fila_upd.pack(anchor="w")
+        self.btn_buscar_upd = button(
+            fila_upd, "Buscar actualizaciones", self.buscar_actualizacion, "primary"
+        )
+        self.btn_buscar_upd.pack(side="left", padx=(0, 10))
+        self.btn_instalar_upd = button(
+            fila_upd, "Actualizar ahora", self.instalar_actualizacion, "ghost"
+        )
+        button(
+            fila_upd, "Ver en GitHub",
+            lambda: webbrowser.open(GITHUB_RELEASES_URL), "ghost"
+        ).pack(side="left")
+
     @staticmethod
     def _seccion(master, titulo):
         caja = card(master)
@@ -115,6 +159,78 @@ class AjustesPage(ctk.CTkFrame):
         cuerpo = ctk.CTkFrame(caja, fg_color="transparent")
         cuerpo.pack(fill="x", padx=18, pady=(0, 16))
         return cuerpo
+
+    def _guardar_sonido(self):
+        activo = "1" if self.switch_sonido.get() else "0"
+        self.app.db.guardar_ajustes(sonido_escaneo=activo)
+        if activo == "1":
+            reproducir_sonido("ok")
+
+    def buscar_actualizacion(self):
+        self.btn_buscar_upd.configure(state="disabled", text="Buscando...")
+        self.btn_instalar_upd.pack_forget()
+        self.lbl_estado_update.configure(text="Consultando GitHub Releases...")
+        actualizador.buscar_actualizacion_async(self, self._al_recibir_update)
+
+    def _al_recibir_update(self, res: dict):
+        self.btn_buscar_upd.configure(state="normal", text="Buscar actualizaciones")
+        if not res.get("ok"):
+            self.lbl_estado_update.configure(text=res.get("error", "No se pudo verificar."))
+            toast(self.app, res.get("error", "No se pudo verificar"), "error")
+            return
+        self._update_info = res
+        if res.get("hay_actualizacion"):
+            remota = res["version_remota"]
+            if actualizador.puede_auto_instalar() and res.get("exe_url"):
+                texto_btn = f"Descargar e instalar v{remota}"
+            else:
+                texto_btn = f"Abrir descarga v{remota}"
+            self.lbl_estado_update.configure(
+                text=f"¡Hay una nueva versión disponible: v{remota}! (Tenés v{APP_VERSION})."
+            )
+            self.btn_instalar_upd.configure(text=texto_btn, state="normal")
+            self.btn_instalar_upd.pack(side="left", padx=(0, 10))
+            toast(self.app, f"Nueva versión disponible: v{remota}")
+        else:
+            self.lbl_estado_update.configure(
+                text=f"Tenés la última versión (v{APP_VERSION})."
+            )
+            toast(self.app, "GestorLocal está actualizado")
+
+    def instalar_actualizacion(self):
+        info_upd = self._update_info or {}
+        url_exe = info_upd.get("exe_url") or ""
+        url_pagina = info_upd.get("url_pagina") or GITHUB_RELEASES_URL
+        if not actualizador.puede_auto_instalar() or not url_exe:
+            webbrowser.open(url_pagina)
+            return
+        if not confirm(
+            self.app,
+            "Actualizar GestorLocal",
+            f"Se va a descargar la versión v{info_upd.get('version_remota')} y la app se reiniciará sola para instalarla.",
+            "Actualizar ahora",
+        ):
+            return
+        self.btn_instalar_upd.configure(state="disabled", text="Descargando 0%...")
+        self.btn_buscar_upd.configure(state="disabled")
+        actualizador.descargar_e_instalar_async(
+            url_exe,
+            self,
+            al_progreso=lambda p: self.btn_instalar_upd.configure(text=f"Descargando {p}%..."),
+            al_terminar=self._al_terminar_descarga,
+            al_error=self._al_fallar_descarga,
+        )
+
+    def _al_terminar_descarga(self, ruta_exe: Path):
+        self.lbl_estado_update.configure(text="Descarga completa. Reiniciando para actualizar...")
+        actualizador.lanzar_reemplazo_exe(ruta_exe)
+        self.app._salir()
+
+    def _al_fallar_descarga(self, err: str):
+        self.btn_buscar_upd.configure(state="normal")
+        self.btn_instalar_upd.configure(state="normal", text="Reintentar descarga")
+        self.lbl_estado_update.configure(text=f"No se pudo descargar: {err}")
+        toast(self.app, "Error al descargar la actualización", "error")
 
     def _actualizar_copias(self):
         copias = self.app.db.listar_copias()
@@ -153,6 +269,10 @@ class AjustesPage(ctk.CTkFrame):
             campo.insert(0, db.ajuste(clave))
         self.decimales.set(next((k for k, v in DECIMALES.items() if v == db.ajuste("decimales")), "Sin decimales"))
         self.tema.set(next((k for k, v in TEMAS.items() if v == db.ajuste("tema")), "Oscuro"))
+        if db.ajuste("sonido_escaneo") != "0":
+            self.switch_sonido.select()
+        else:
+            self.switch_sonido.deselect()
         self.vaciar_boton.configure(state="normal" if db.cantidad_ejemplos() else "disabled")
         self._actualizar_copias()
 

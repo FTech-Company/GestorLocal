@@ -32,7 +32,7 @@ class ProductForm(ctk.CTkFrame):
         self.disponible = ctk.CTkSwitch(self, text="Disponible", font=T.font(14),
                                         text_color=T.TEXT, progress_color=T.ACCENT)
         self._campo("¿Está a la venta?", self.disponible, 5, 0)
-        self.nota = self._campo("Nota (opcional)", entry(self, "Proveedor, ubicación..."), 5, 1, span=2)
+        self.nota = self._campo("Nota (opcional)", entry(self, "Proveedor, ubicación..."), 5, 1)
         self.clear()
 
         for campo in (self.precio, self.costo, self.margen_pct):
@@ -69,6 +69,7 @@ class ProductForm(ctk.CTkFrame):
         self._poner(self.nombre, p["nombre"])
         self._poner(self.precio, numero_a_texto(p["precio"]))
         self._poner(self.costo, numero_a_texto(p["costo"]) if p.get("costo") else "")
+        self._poner(self.margen_pct, "")
         self.categoria.set(p["categoria"])
         self._poner(self.stock, "" if p["stock"] is None else str(p["stock"]))
         self._poner(self.stock_min, "" if p["stock_min"] is None else str(p["stock_min"]))
@@ -115,7 +116,10 @@ class ProductForm(ctk.CTkFrame):
         """Si el user toca el %, recalcula precio; si toca precio/costo, solo muestra."""
         if self._recalculando:
             return
-        if event is not None and event.widget is self.margen_pct:
+        if event is not None and event.widget in (
+            self.margen_pct,
+            getattr(self.margen_pct, "_entry", None),
+        ):
             self._calcular_precio_desde_margen()
         else:
             self._actualizar_margen()

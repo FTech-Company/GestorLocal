@@ -1,14 +1,18 @@
-"""Rutas, números y texto. Sin dependencias de la interfaz."""
+"""Rutas, versión, sonido, números y texto. Sin dependencias de la interfaz."""
 import math
 import os
 import re
 import sys
+import threading
 import unicodedata
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 APP_NAME = "GestorLocal"
+APP_VERSION = "2.3.2"
+GITHUB_REPO = "FTech-Company/GestorLocal"
+GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 DB_NAME = "gestor.db"
 
 
@@ -42,6 +46,22 @@ def data_dir() -> Path:
     except OSError:
         local.mkdir(parents=True, exist_ok=True)
         return local
+
+
+def reproducir_sonido(tipo: str = "ok") -> None:
+    """Beep corto no bloqueante al escanear ('ok' o 'error')."""
+    def _sonar():
+        try:
+            import winsound
+            if tipo == "error":
+                winsound.Beep(420, 140)
+                winsound.Beep(320, 180)
+            else:
+                winsound.Beep(1150, 80)
+        except Exception:
+            pass
+
+    threading.Thread(target=_sonar, daemon=True).start()
 
 
 def registrar_error(detalle: str) -> Path:

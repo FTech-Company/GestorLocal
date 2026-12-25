@@ -1,7 +1,7 @@
 """Ventana para exportar ventas (con ítems y pagos) e historial a Excel o CSV."""
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog
+from tkinter import TclError, filedialog
 
 import customtkinter as ctk
 
@@ -19,6 +19,7 @@ from ui import theme as T
 from ui.widgets import (
     Modal, button, card, entry, label, option_menu, segmented, toast,
 )
+from utils import registrar_error
 
 PERIODOS_UI = {
     "Hoy": "dia",
@@ -63,6 +64,13 @@ def _parse_fecha_ui(texto: str) -> str:
     raise ValueError(f"Fecha inválida: «{t}». Usá formato DD/MM/AAAA.")
 
 
+def _asegurar_extension(ruta_str: str, ext: str) -> Path:
+    destino = Path(ruta_str)
+    if not destino.suffix:
+        destino = destino.with_suffix(ext)
+    return destino
+
+
 class ExportarReportesDialog(Modal):
     """Exportación de ventas, ítems, pagos e historial de movimientos."""
 
@@ -70,6 +78,8 @@ class ExportarReportesDialog(Modal):
         super().__init__(app, "Exportar ventas e historial")
         self.app = app
         self._al_cerrar = al_cerrar
+        self._cerrado = False
+        self._espera_preview = None
 
         label(self, "Exportar ventas e historial", size=18, bold=True).pack(
             anchor="w", padx=20, pady=(16, 8)
@@ -105,7 +115,7 @@ class ExportarReportesDialog(Modal):
         self.hasta = entry(self.custom_frame, "DD/MM/AAAA", width=116, height=30)
         self.hasta.pack(side="left")
         for campo in (self.desde, self.hasta):
-            campo.bind("<KeyRelease>", lambda _e: self._actualizar_preview())
+            campo.bind("<KeyRelease>", lambda _e: self._programar_preview())
 
         fila_fmt = ctk.CTkFrame(cuerpo, fg_color="transparent")
         fila_fmt.pack(fill="x", pady=(0, 8))
@@ -157,15 +167,61 @@ class ExportarReportesDialog(Modal):
         pie = ctk.CTkFrame(self, fg_color="transparent")
         pie.pack(fill="x", padx=20, pady=(0, 16))
         button(pie, "📤 Exportar…", self._exportar, width=136).pack(side="left")
-        button(pie, "Abrir carpeta", lambda: abrir_archivo(carpeta_exportaciones()), "ghost", width=116).pack(
+        button(pie, "Abrir carpeta", self._abrir_carpeta, "ghost", width=116).pack(
             side="left", padx=8
         )
         button(pie, "Cerrar  (Esc)", self.destroy, "ghost").pack(side="right")
 
         self._cambiar_modo()
 
+    def _recuperar_grab(self):
+        if self._cerrado:
+            return
+        try:
+            if self.winfo_exists():
+                self.lift()
+                self.grab_set()
+        except TclError:
+            pass
+
+    def _cancelar_preview(self):
+        if self._espera_preview is not None:
+            try:
+                self.after_cancel(self._espera_preview)
+            except TclError:
+                pass
+            self._espera_preview = None
+
+    def _programar_preview(self):
+        self._cancelar_preview()
+        if self._cerrado:
+            return
+        try:
+            self._espera_preview = self.after(180, self._actualizar_preview)
+        except TclError:
+            self._espera_preview = None
+
+    def _abrir_carpeta(self):
+        try:
+            abrir_archivo(carpeta_exportaciones())
+        except Exception as err:
+            toast(self, f"No se pudo abrir la carpeta: {err}", "error")
+
+    def _abrir_resultado(self, destino: Path, mensaje_ok: str, abrir: bool):
+        if abrir:
+            try:
+                abrir_archivo(destino)
+            except Exception as err:
+                toast(
+                    self.app,
+                    f"{mensaje_ok}, pero no se pudo abrir automáticamente: {err}",
+                    "warn",
+                )
+                return
+        toast(self.app, mensaje_ok)
+
     def _rango_actual(self, estricto: bool = False) -> tuple[str, str]:
-        cod = PERIODOS_UI[self.periodo.get()]
+        cod = PERIODOS_UI.get(self.periodo.get(), "mes")
         if cod != "custom":
             return rango_periodo(cod)
         try:
@@ -182,8 +238,10 @@ class ExportarReportesDialog(Modal):
         return d, h
 
     def _al_cambiar_periodo(self):
-        if PERIODOS_UI[self.periodo.get()] == "custom":
-            self.custom_frame.pack(fill="x", pady=(0, 8), before=self.extra_ventas if self.modo.get() == "Ventas" else self.extra_hist)
+        if PERIODOS_UI.get(self.periodo.get(), "mes") == "custom":
+            target = self.extra_ventas if self.modo.get() == "Ventas" else self.extra_hist
+            ref = target if target.winfo_manager() else self.lbl_info
+            self.custom_frame.pack(fill="x", pady=(0, 8), before=ref)
             self.desde.focus_set()
         else:
             self.custom_frame.pack_forget()
@@ -199,7 +257,7 @@ class ExportarReportesDialog(Modal):
         self._actualizar_opciones()
 
     def _actualizar_opciones(self):
-        es_csv = FORMATOS_UI[self.formato.get()] == "csv"
+        es_csv = FORMATOS_UI.get(self.formato.get(), "xlsx") == "csv"
         if self.modo.get() == "Ventas" and es_csv:
             self.csv_parte_frame.pack(fill="x", pady=(0, 4))
         else:
@@ -207,7 +265,16 @@ class ExportarReportesDialog(Modal):
         self._actualizar_preview()
 
     def _actualizar_preview(self):
-        cod = PERIODOS_UI[self.periodo.get()]
+        self._cancelar_preview()
+        if self._cerrado:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except TclError:
+            return
+
+        cod = PERIODOS_UI.get(self.periodo.get(), "mes")
         if cod == "custom":
             try:
                 desde, hasta = self._rango_actual(estricto=True)
@@ -218,27 +285,40 @@ class ExportarReportesDialog(Modal):
             desde, hasta = self._rango_actual(estricto=False)
 
         db = self.app.db
-        if self.modo.get() == "Ventas":
-            anul = bool(self.inc_anuladas.get())
-            ventas = db.ventas_para_exportar(desde=desde, hasta=hasta, incluir_anuladas=anul)
-            items = db.venta_items_para_exportar(desde=desde, hasta=hasta, incluir_anuladas=anul)
-            n_anu = sum(1 for v in ventas if v["anulada"])
-            detalle_fmt = (
-                "Excel incluirá 3 hojas: Ventas, Detalle ítems y Pagos."
-                if FORMATOS_UI[self.formato.get()] == "xlsx"
-                else "CSV usa codificación UTF-8 con separador ';' para Excel."
-            )
-            extra = f" ({n_anu} anuladas)" if n_anu else ""
+        try:
+            if self.modo.get() == "Ventas":
+                anul = bool(self.inc_anuladas.get())
+                ventas = db.ventas_para_exportar(
+                    desde=desde, hasta=hasta, incluir_anuladas=anul
+                )
+                items = db.venta_items_para_exportar(
+                    desde=desde, hasta=hasta, incluir_anuladas=anul
+                )
+                n_anu = sum(1 for v in ventas if v.get("anulada"))
+                ext = FORMATOS_UI.get(self.formato.get(), "xlsx")
+                if ext == "xlsx":
+                    detalle_fmt = "Excel incluirá 3 hojas: Ventas, Detalle ítems y Pagos."
+                elif CSV_PARTES.get(self.csv_parte.get(), "todos") == "todos":
+                    detalle_fmt = "Se guardarán 3 archivos CSV (ventas, ítems y pagos) en la carpeta elegida."
+                else:
+                    detalle_fmt = "CSV usa codificación UTF-8 con separador ';' para Excel."
+                extra = f" ({n_anu} anuladas)" if n_anu else ""
+                self.lbl_info.configure(
+                    text=f"Listo para exportar: {len(ventas)} ventas{extra} · {len(items)} ítems.\n{detalle_fmt}",
+                    text_color=T.MUTED,
+                )
+            else:
+                tipo = TIPOS_MOV_UI.get(self.tipo_mov.get())
+                movs = db.movimientos_para_exportar(desde=desde, hasta=hasta, tipo=tipo)
+                self.lbl_info.configure(
+                    text=f"Listo para exportar: {len(movs)} movimiento(s) del historial.",
+                    text_color=T.MUTED,
+                )
+        except Exception as err:
+            registrar_error(repr(err))
             self.lbl_info.configure(
-                text=f"Listo para exportar: {len(ventas)} ventas{extra} · {len(items)} ítems.\n{detalle_fmt}",
-                text_color=T.MUTED,
-            )
-        else:
-            tipo = TIPOS_MOV_UI[self.tipo_mov.get()]
-            movs = db.movimientos_para_exportar(desde=desde, hasta=hasta, tipo=tipo)
-            self.lbl_info.configure(
-                text=f"Listo para exportar: {len(movs)} movimiento(s) del historial.",
-                text_color=T.MUTED,
+                text=f"No se pudo calcular la vista previa: {err}",
+                text_color=T.ESTADOS["sin"][2],
             )
 
     def _exportar(self):
@@ -250,10 +330,13 @@ class ExportarReportesDialog(Modal):
 
         db = self.app.db
         sello = datetime.now().strftime("%Y%m%d_%H%M%S")
-        ext = FORMATOS_UI[self.formato.get()]
+        ext = FORMATOS_UI.get(self.formato.get(), "xlsx")
         es_ventas = self.modo.get() == "Ventas"
         abrir = bool(self.abrir_al_terminar.get())
         base_dir = carpeta_exportaciones()
+
+        ruta_abrir: Path | None = None
+        mensaje_ok = ""
 
         try:
             if es_ventas:
@@ -268,16 +351,17 @@ class ExportarReportesDialog(Modal):
                         filetypes=[("Excel", "*.xlsx")],
                     )
                     if not elegido:
-                        self.grab_set()
+                        self._recuperar_grab()
                         return
+                    destino = _asegurar_extension(elegido, ".xlsx")
                     ruta, info_exp = exportar_ventas_xlsx(
-                        db, Path(elegido), desde=desde, hasta=hasta, incluir_anuladas=anul
+                        db, destino, desde=desde, hasta=hasta, incluir_anuladas=anul
                     )
-                    if abrir:
-                        abrir_archivo(ruta)
-                    toast(self.app, f"Exportado: {info_exp['ventas']} ventas en {ruta.name}")
+                    cant_v = info_exp.get("ventas", 0) if isinstance(info_exp, dict) else 0
+                    ruta_abrir = ruta
+                    mensaje_ok = f"Exportado: {cant_v} ventas en {ruta.name}"
                 else:
-                    parte = CSV_PARTES[self.csv_parte.get()]
+                    parte = CSV_PARTES.get(self.csv_parte.get(), "todos")
                     if parte == "todos":
                         carpeta = filedialog.askdirectory(
                             parent=self,
@@ -285,14 +369,14 @@ class ExportarReportesDialog(Modal):
                             initialdir=str(base_dir),
                         )
                         if not carpeta:
-                            self.grab_set()
+                            self._recuperar_grab()
                             return
+                        carpeta_path = Path(carpeta)
                         rutas = exportar_ventas_csv_lote(
-                            db, Path(carpeta), desde=desde, hasta=hasta, incluir_anuladas=anul
+                            db, carpeta_path, desde=desde, hasta=hasta, incluir_anuladas=anul
                         )
-                        if abrir:
-                            abrir_archivo(Path(carpeta))
-                        toast(self.app, f"Exportados {len(rutas)} archivos CSV")
+                        ruta_abrir = carpeta_path
+                        mensaje_ok = f"Exportados {len(rutas)} archivos CSV"
                     else:
                         elegido = filedialog.asksaveasfilename(
                             parent=self,
@@ -303,17 +387,17 @@ class ExportarReportesDialog(Modal):
                             filetypes=[("CSV", "*.csv")],
                         )
                         if not elegido:
-                            self.grab_set()
+                            self._recuperar_grab()
                             return
+                        destino = _asegurar_extension(elegido, ".csv")
                         ruta, n = exportar_ventas_csv(
-                            db, Path(elegido), parte=parte,
+                            db, destino, parte=parte,
                             desde=desde, hasta=hasta, incluir_anuladas=anul,
                         )
-                        if abrir:
-                            abrir_archivo(ruta)
-                        toast(self.app, f"Exportadas {n} filas en {ruta.name}")
+                        ruta_abrir = ruta
+                        mensaje_ok = f"Exportadas {n} filas en {ruta.name}"
             else:
-                tipo = TIPOS_MOV_UI[self.tipo_mov.get()]
+                tipo = TIPOS_MOV_UI.get(self.tipo_mov.get())
                 if ext == "xlsx":
                     elegido = filedialog.asksaveasfilename(
                         parent=self,
@@ -324,10 +408,11 @@ class ExportarReportesDialog(Modal):
                         filetypes=[("Excel", "*.xlsx")],
                     )
                     if not elegido:
-                        self.grab_set()
+                        self._recuperar_grab()
                         return
+                    destino = _asegurar_extension(elegido, ".xlsx")
                     ruta, n = exportar_historial_xlsx(
-                        db, Path(elegido), desde=desde, hasta=hasta, tipo=tipo
+                        db, destino, desde=desde, hasta=hasta, tipo=tipo
                     )
                 else:
                     elegido = filedialog.asksaveasfilename(
@@ -339,21 +424,35 @@ class ExportarReportesDialog(Modal):
                         filetypes=[("CSV", "*.csv")],
                     )
                     if not elegido:
-                        self.grab_set()
+                        self._recuperar_grab()
                         return
+                    destino = _asegurar_extension(elegido, ".csv")
                     ruta, n = exportar_historial_csv(
-                        db, Path(elegido), desde=desde, hasta=hasta, tipo=tipo
+                        db, destino, desde=desde, hasta=hasta, tipo=tipo
                     )
-                if abrir:
-                    abrir_archivo(ruta)
-                toast(self.app, f"Exportados {n} movimientos en {ruta.name}")
-        except Exception as err:
-            toast(self, str(err), "error")
-            self.grab_set()
+                ruta_abrir = ruta
+                mensaje_ok = f"Exportados {n} movimientos en {ruta.name}"
+        except PermissionError:
+            toast(
+                self,
+                "No se pudo escribir el archivo. Cerralo en Excel o elegí otra carpeta.",
+                "error",
+            )
+            self._recuperar_grab()
             return
+        except Exception as err:
+            registrar_error(repr(err))
+            toast(self, f"No se pudo exportar: {err}", "error")
+            self._recuperar_grab()
+            return
+
+        if ruta_abrir is not None:
+            self._abrir_resultado(ruta_abrir, mensaje_ok, abrir)
         self.destroy()
 
     def destroy(self):
+        self._cerrado = True
+        self._cancelar_preview()
         cb = self._al_cerrar
         self._al_cerrar = None
         super().destroy()

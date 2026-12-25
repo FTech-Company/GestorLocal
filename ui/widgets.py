@@ -1,5 +1,5 @@
 """Piezas reutilizables: botones, tarjetas, pills, tablas, avisos y diálogos."""
-from tkinter import ttk
+from tkinter import TclError, ttk
 
 import customtkinter as ctk
 
@@ -70,7 +70,8 @@ class Badge(ctk.CTkLabel):
 # ---------- tabla de vista previa ----------
 def estilizar_tablas():
     """Los Treeview no siguen el tema de CustomTkinter: se colorean a mano."""
-    i = 1 if ctk.get_appearance_mode() == "Dark" else 0
+    i = 1 if ctk.get_appearance_mode().lower() == "dark" else 0
+    acento = T.ACCENT[i] if isinstance(T.ACCENT, (tuple, list)) else T.ACCENT
     estilo = ttk.Style()
     estilo.theme_use("clam")
     estilo.layout("App.Treeview", [("Treeview.treearea", {"sticky": "nswe"})])  # sin borde
@@ -78,7 +79,9 @@ def estilizar_tablas():
                      foreground=T.TEXT[i], rowheight=30, borderwidth=0, font=T.font(11))
     estilo.configure("App.Treeview.Heading", background=T.SIDEBAR[i], foreground=T.TEXT[i],
                      relief="flat", font=T.font(11, True))
-    estilo.map("App.Treeview", background=[("selected", T.ACCENT)])
+    estilo.map("App.Treeview",
+               background=[("selected", acento)],
+               foreground=[("selected", "#FFFFFF")])
     estilo.map("App.Treeview.Heading", background=[("active", T.HOVER[i])])
 
 
@@ -104,46 +107,128 @@ class Tabla(ctk.CTkFrame):
 
 # ---------- avisos ----------
 def toast(root, mensaje: str, tipo: str = "ok"):
+    try:
+        if not root.winfo_exists():
+            return
+    except TclError:
+        return
+    timer_ant = getattr(root, "_toast_after", None)
+    if timer_ant is not None:
+        try:
+            root.after_cancel(timer_ant)
+        except TclError:
+            pass
+        root._toast_after = None
     anterior = getattr(root, "_toast", None)
-    if anterior is not None and anterior.winfo_exists():
-        anterior.destroy()
-    _, fondo, color = T.ESTADOS["sin" if tipo == "error" else "ok"]
+    if anterior is not None:
+        try:
+            if anterior.winfo_exists():
+                anterior.destroy()
+        except TclError:
+            pass
+    clave = "sin" if tipo == "error" else ("bajo" if tipo == "warn" else "ok")
+    _, fondo, color = T.ESTADOS[clave]
     aviso = ctk.CTkFrame(root, fg_color=fondo, corner_radius=10)
     ctk.CTkLabel(aviso, text=mensaje, font=T.font(13, True), text_color=color,
                  wraplength=420, justify="left").pack(padx=18, pady=10)
     aviso.place(relx=1.0, rely=1.0, x=-20, y=-20, anchor="se")
     aviso.lift()
     root._toast = aviso
-    root.after(4000 if tipo == "error" else 2200, lambda: aviso.winfo_exists() and aviso.destroy())
+
+    def _cerrar():
+        root._toast_after = None
+        try:
+            if aviso.winfo_exists():
+                aviso.destroy()
+        except TclError:
+            pass
+
+    root._toast_after = root.after(4000 if tipo == "error" else 2200, _cerrar)
 
 
 class Modal(ctk.CTkToplevel):
+    _MAX_INTENTOS_GRAB = 10
+
     def __init__(self, root, titulo: str):
         super().__init__(root, fg_color=T.BG)
         self.root = root
+        self._cerrado = False
+        self._grab_anterior = None
+        self._intentos_mostrar = 0
         self.title(titulo)
         self.resizable(False, False)
         self.transient(root)
         self.bind("<Escape>", lambda _e: self.destroy())
-        self.after(150, self._mostrar)  # CustomTkinter redibuja la ventana al crearla en Windows
+        self._timer_mostrar = self.after(150, self._mostrar)
 
     def _mostrar(self):
-        if not self.winfo_exists():
+        self._timer_mostrar = None
+        if self._cerrado:
+            return
+        try:
+            if not self.winfo_exists() or not self.root.winfo_exists():
+                return
+        except TclError:
             return
         self.update_idletasks()
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - self.winfo_width()) // 2
-        y = self.root.winfo_rooty() + (self.root.winfo_height() - self.winfo_height()) // 3
-        self.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        ancho = max(1, self.winfo_width())
+        alto = max(1, self.winfo_height())
+        rx = self.root.winfo_rootx()
+        ry = self.root.winfo_rooty()
+        rw = max(1, self.root.winfo_width())
+        rh = max(1, self.root.winfo_height())
+        x = rx + (rw - ancho) // 2
+        y = ry + (rh - alto) // 3
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        if rx >= 0:
+            x = max(0, min(x, max(0, sw - ancho)))
+        if ry >= 0:
+            y = max(0, min(y, max(0, sh - alto - 40)))
+        self.geometry(f"+{x}+{y}")
         self.lift()
         try:
+            actual = self.root.grab_current()
+            if actual is not None and actual is not self:
+                self._grab_anterior = actual
             self.grab_set()
-        except Exception:
-            self.after(100, self._mostrar)
-            return
+        except TclError:
+            self._intentos_mostrar += 1
+            if self._intentos_mostrar < self._MAX_INTENTOS_GRAB:
+                self._timer_mostrar = self.after(100, self._mostrar)
+                return
         self.al_mostrar()
 
     def al_mostrar(self):
-        self.focus_force()
+        try:
+            self.focus_force()
+        except TclError:
+            pass
+
+    def destroy(self):
+        self._cerrado = True
+        if self._timer_mostrar is not None:
+            try:
+                self.after_cancel(self._timer_mostrar)
+            except TclError:
+                pass
+            self._timer_mostrar = None
+        grab_ant = self._grab_anterior
+        self._grab_anterior = None
+        try:
+            if self.winfo_exists() and self.grab_current() is self:
+                self.grab_release()
+        except TclError:
+            pass
+        super().destroy()
+        if grab_ant is not None and grab_ant is not self:
+            try:
+                if grab_ant.winfo_exists():
+                    grab_ant.lift()
+                    grab_ant.grab_set()
+                    grab_ant.focus_force()
+            except TclError:
+                pass
 
 
 class _Confirm(Modal):
@@ -164,7 +249,10 @@ class _Confirm(Modal):
 
 def confirm(root, titulo, mensaje, si="Aceptar", peligro=False, solo_aceptar=False) -> bool:
     dialogo = _Confirm(root, titulo, mensaje, si, peligro, solo_aceptar)
-    root.wait_window(dialogo)
+    try:
+        root.wait_window(dialogo)
+    except TclError:
+        return False
     return dialogo.resultado
 
 

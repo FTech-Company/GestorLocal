@@ -15,6 +15,7 @@ from ui.widgets import (
 )
 from utils import (
     formato_moneda, normalizar, numero_a_texto, parse_numero, recortar, redondear,
+    reproducir_sonido,
 )
 
 try:
@@ -541,6 +542,14 @@ class CajaPage(ctk.CTkFrame):
         self._armar_cobrar(self.pestanas.add(self.COBRAR))
         self._armar_ventas(self.pestanas.add(self.VENTAS))
 
+    def _sonar(self, tipo: str = "ok"):
+        try:
+            activo = self.app.db.ajuste("sonido_escaneo") != "0"
+        except Exception:
+            activo = True
+        if activo:
+            reproducir_sonido(tipo)
+
     # ---------- pestaña Cobrar ----------
     def _armar_cobrar(self, tab):
         tab.grid_columnconfigure(0, weight=3)
@@ -803,14 +812,14 @@ class CajaPage(ctk.CTkFrame):
         encontrado = self.app.db.buscar_por_codigo(texto)
         if encontrado is not None:
             self.scan_entrada.delete(0, "end")
-            self.agregar_al_carrito(encontrado["id"])
+            self._sonar("ok" if self.agregar_al_carrito(encontrado["id"]) else "error")
             self.after(20, self.scan_entrada.focus_set)
             return "break"
 
         combo_enc = self.app.db.buscar_combo_por_codigo(texto)
         if combo_enc is not None:
             self.scan_entrada.delete(0, "end")
-            self.agregar_combo_al_carrito(combo_enc["id"])
+            self._sonar("ok" if self.agregar_combo_al_carrito(combo_enc["id"]) else "error")
             self.after(20, self.scan_entrada.focus_set)
             return "break"
 
@@ -824,7 +833,7 @@ class CajaPage(ctk.CTkFrame):
         ]
         if len(coincidencias) == 1:
             self.scan_entrada.delete(0, "end")
-            self.agregar_al_carrito(coincidencias[0]["id"])
+            self._sonar("ok" if self.agregar_al_carrito(coincidencias[0]["id"]) else "error")
             self.after(20, self.scan_entrada.focus_set)
             return "break"
         if len(coincidencias) > 1:
@@ -837,7 +846,7 @@ class CajaPage(ctk.CTkFrame):
         ]
         if len(combos_coinc) == 1:
             self.scan_entrada.delete(0, "end")
-            self.agregar_combo_al_carrito(combos_coinc[0]["id"])
+            self._sonar("ok" if self.agregar_combo_al_carrito(combos_coinc[0]["id"]) else "error")
             self.after(20, self.scan_entrada.focus_set)
             return "break"
 
@@ -850,6 +859,7 @@ class CajaPage(ctk.CTkFrame):
             )
             return "break"
 
+        self._sonar("error")
         toast(self.app, f"No se encontró: {texto}", "error")
         self.scan_entrada.select_range(0, "end")
         self.scan_entrada.focus_set()
@@ -857,11 +867,13 @@ class CajaPage(ctk.CTkFrame):
 
     def _al_recibir_codigo_online(self, codigo: str, datos: dict | None):
         if not datos:
+            self._sonar("error")
             toast(self.app, f"No se encontró: {codigo}", "error")
             self.scan_entrada.select_range(0, "end")
             self.scan_entrada.focus_set()
             return
 
+        self._sonar("ok")
         nom = datos.get("nombre", "")
         cat = datos.get("categoria", "")
         if confirm(
@@ -913,21 +925,21 @@ class CajaPage(ctk.CTkFrame):
                     total += it["cantidad"] * c["cantidad"]
         return total
 
-    def agregar_al_carrito(self, pid: int):
+    def agregar_al_carrito(self, pid: int) -> bool:
         p = self.app.db.producto(pid)
         if p is None:
             toast(self.app, "El producto ya no existe", "error")
-            return
+            return False
         if not p["disponible"]:
             toast(self.app, f"«{p['nombre']}» está marcado como no disponible", "error")
-            return
+            return False
         if p["stock"] is not None and self._stock_reservado(pid) + 1 > p["stock"]:
             toast(
                 self.app,
                 f"Stock insuficiente para «{p['nombre']}» (disponible: {p['stock']})",
                 "error",
             )
-            return
+            return False
         actual_en_carrito = self.carrito[pid]["cantidad"] if pid in self.carrito else 0
         nueva_cant = actual_en_carrito + 1
         self.carrito[pid] = {
@@ -940,6 +952,7 @@ class CajaPage(ctk.CTkFrame):
         }
         self._dibujar_carrito()
         toast(self.app, f"Agregado: {p['nombre']} (×{nueva_cant})")
+        return True
 
     def cambiar_cantidad(self, pid: int, delta: int):
         item = self.carrito.get(pid)

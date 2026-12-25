@@ -3,6 +3,7 @@ import traceback
 
 import customtkinter as ctk
 
+import actualizador
 from database import Database
 from ui import theme as T
 from ui.ajustes import AjustesPage
@@ -16,7 +17,7 @@ from ui.inicio_app import AsistenteInicialDialog, SplashWindow
 from ui.productos import ProductosPage
 from ui.seguridad import SeguridadDialog
 from ui.widgets import Modal, button, card, estilizar_tablas, label, toast
-from utils import registrar_error, resource_path
+from utils import APP_VERSION, registrar_error, resource_path
 
 SECCIONES = [
     ("inicio", "🏠   Inicio / Resumen", InicioPage),
@@ -39,6 +40,7 @@ ATAJOS = [
     ("Ctrl + F", "Ir a Productos y enfocar el buscador"),
     ("F2", "En Caja: buscar producto · En Productos/Historial: buscador · Otras: ir a Caja"),
     ("F9", "En Caja (Cobrar): cobrar venta · Otras pantallas: ir a Caja"),
+    ("F11", "Alternar modo pantalla completa / normal"),
     ("Ctrl + Enter", "En Caja (Cobrar): cobrar · En Carga/Ajustes: guardar"),
     ("Ctrl + S", "Guardar pantalla actual / Cobrar en Caja"),
     ("Ctrl + 1 … 7", "Cambiar entre secciones del menú lateral"),
@@ -82,7 +84,7 @@ class App(ctk.CTk):
         self._copia_automatica()
         ctk.set_appearance_mode(self.db.ajuste("tema"))
         estilizar_tablas()
-        self.title("GestorLocal")
+        self.title(f"GestorLocal v{APP_VERSION}")
         self.geometry("1240x720")
         self.minsize(1080, 600)
         icono = resource_path("icono.ico")
@@ -92,6 +94,8 @@ class App(ctk.CTk):
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
         self._navegando_teclado = False
+        self._pantalla_completa = False
+        self._estaba_zoomed = False
         self._jobs_foco_menu: list[str] = []
         self.indicadores = {}
         self._armar_barra()
@@ -108,6 +112,7 @@ class App(ctk.CTk):
         self.bind("<F1>", self._mostrar_atajos)
         self.bind("<F2>", self._accion_f2)
         self.bind("<F9>", self._accion_f9)
+        self.bind("<F11>", self._alternar_pantalla_completa)
         self.bind("<Up>", lambda e: self._mover_menu(e, -1, False))
         self.bind("<Down>", lambda e: self._mover_menu(e, 1, False))
         self.bind("<Alt-Up>", lambda e: self._mover_menu(e, -1, True))
@@ -134,6 +139,36 @@ class App(ctk.CTk):
             self.after(120, lambda: AsistenteInicialDialog(self))
         else:
             self.after(90, self._enfocar_ventana_inicial)
+        self.after(3000, self._chequear_actualizacion_inicio)
+
+    def _chequear_actualizacion_inicio(self):
+        actualizador.buscar_actualizacion_async(self, self._avisar_actualizacion)
+
+    def _avisar_actualizacion(self, res: dict):
+        if res.get("ok") and res.get("hay_actualizacion"):
+            toast(
+                self,
+                f"Nueva versión v{res['version_remota']} disponible (Ajustes → Buscar actualizaciones)",
+            )
+
+    def _alternar_pantalla_completa(self, event=None):
+        if event is not None and not self._evento_de_app(event):
+            return
+        self._pantalla_completa = not self._pantalla_completa
+        if self._pantalla_completa:
+            try:
+                self._estaba_zoomed = self.state() == "zoomed"
+            except Exception:
+                self._estaba_zoomed = False
+            self.attributes("-fullscreen", True)
+        else:
+            self.attributes("-fullscreen", False)
+            if (
+                getattr(self, "_estaba_zoomed", False)
+                and self.tk.call("tk", "windowingsystem") == "win32"
+            ):
+                self.after(20, lambda: self.state("zoomed"))
+        return "break"
 
     def _enfocar_ventana_inicial(self):
         if self._hay_modal_abierto():
@@ -188,8 +223,11 @@ class App(ctk.CTk):
             self.indicadores[clave] = indicador
 
         label(
+            barra, f"v{APP_VERSION}", size=10, muted=True, anchor="center"
+        ).pack(side="bottom", fill="x", padx=12, pady=(0, 10))
+        label(
             barra, "↑↓ Menú  ·  ←→ Pestañas  ·  F1", size=10, muted=True, anchor="center"
-        ).pack(side="bottom", fill="x", padx=12, pady=(0, 12))
+        ).pack(side="bottom", fill="x", padx=12, pady=(0, 2))
         self.switch_tema = ctk.CTkSwitch(
             barra, text="Modo oscuro", font=T.font(12),
             text_color=T.TEXT, progress_color=T.ACCENT,

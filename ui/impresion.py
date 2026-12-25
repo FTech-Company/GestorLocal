@@ -1,7 +1,7 @@
 """Ventanas para generar tickets/comprobantes PDF, etiquetas y carteles de góndola."""
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog
+from tkinter import TclError, filedialog
 
 import customtkinter as ctk
 
@@ -18,7 +18,7 @@ from ui import theme as T
 from ui.widgets import (
     Modal, button, card, entry, label, option_menu, segmented, toast,
 )
-from utils import formato_moneda, normalizar, parse_entero, recortar
+from utils import formato_moneda, normalizar, parse_entero, recortar, registrar_error
 
 FORMATOS_TICKET = {
     "Ticket 58 mm": "58mm",
@@ -48,12 +48,52 @@ def _config_pdf(db) -> dict:
     }
 
 
+def _moneda_y_decimales(db) -> tuple[str, int]:
+    simbolo = db.ajuste("moneda") or "$"
+    try:
+        decimales = max(0, int(db.ajuste("decimales") or 0))
+    except (TypeError, ValueError):
+        decimales = 0
+    return simbolo, decimales
+
+
+def _asegurar_pdf(ruta_str: str) -> Path:
+    destino = Path(ruta_str)
+    if not destino.suffix:
+        destino = destino.with_suffix(".pdf")
+    return destino
+
+
+def _recuperar_grab(win):
+    if getattr(win, "_cerrado", False):
+        return
+    try:
+        if win.winfo_exists():
+            win.lift()
+            win.grab_set()
+    except TclError:
+        pass
+
+
 def _restaurar_grab(cb):
     if cb:
         try:
             cb()
         except Exception:
             pass
+
+
+def _abrir_pdf_seguro(destino_toast, ruta: Path, mensaje_ok: str):
+    try:
+        abrir_archivo(ruta)
+    except Exception as err:
+        toast(
+            destino_toast,
+            f"PDF creado ({ruta.name}), pero no se pudo abrir automáticamente: {err}",
+            "warn",
+        )
+        return
+    toast(destino_toast, mensaje_ok)
 
 
 class DatosComprobanteDialog(Modal):
@@ -64,6 +104,7 @@ class DatosComprobanteDialog(Modal):
         self.app = app
         self._al_guardar = al_guardar
         self._al_cerrar = al_cerrar
+        self._cerrado = False
         db = app.db
 
         label(self, "Datos del comprobante", size=18, bold=True).pack(
@@ -104,24 +145,40 @@ class DatosComprobanteDialog(Modal):
         button(pie_btns, "Cancelar  (Esc)", self.destroy, "ghost").pack(side="right")
         button(pie_btns, "Guardar datos", self._guardar).pack(side="right", padx=(0, 8))
 
+    def al_mostrar(self):
+        try:
+            self.focus_force()
+            self.nombre.focus_set()
+            self.nombre.select_range(0, "end")
+            self.nombre.icursor("end")
+        except TclError:
+            pass
+
     def _guardar(self):
         nombre = self.nombre.get().strip() or "Mi Local"
-        self.app.db.guardar_ajustes(
-            nombre_local=nombre,
-            local_direccion=self.direccion.get().strip(),
-            local_telefono=self.telefono.get().strip(),
-            local_cuit=self.cuit.get().strip(),
-            ticket_pie=self.pie.get().strip(),
-            ticket_formato=FORMATOS_TICKET[self.formato.get()],
-        )
-        if hasattr(self.app, "actualizar_nombre"):
+        fmt = FORMATOS_TICKET.get(self.formato.get(), "80mm")
+        try:
+            self.app.db.guardar_ajustes(
+                nombre_local=nombre,
+                local_direccion=self.direccion.get().strip(),
+                local_telefono=self.telefono.get().strip(),
+                local_cuit=self.cuit.get().strip(),
+                ticket_pie=self.pie.get().strip(),
+                ticket_formato=fmt,
+            )
+        except Exception as err:
+            registrar_error(repr(err))
+            toast(self, f"No se pudieron guardar los datos: {err}", "error")
+            return
+        if callable(getattr(self.app, "actualizar_nombre", None)):
             self.app.actualizar_nombre()
         toast(self.app, "Datos del comprobante guardados")
-        if self._al_guardar:
+        if callable(self._al_guardar):
             self._al_guardar()
         self.destroy()
 
     def destroy(self):
+        self._cerrado = True
         cb = self._al_cerrar
         self._al_cerrar = None
         super().destroy()
@@ -136,22 +193,25 @@ class TicketDialog(Modal):
         self.app = app
         self.venta_id = venta_id
         self._al_cerrar = al_cerrar
+        self._cerrado = False
         self.venta = app.db.venta_detalle(venta_id)
         if self.venta is None:
-            self.after(10, self.destroy)
+            self._cerrado = True
+            toast(app, f"La venta #{venta_id} ya no existe", "error")
+            self.after(0, self.destroy)
             return
 
         db = app.db
-        simbolo, decimales = db.ajuste("moneda"), int(db.ajuste("decimales"))
-        total_txt = formato_moneda(self.venta["total"], simbolo, decimales)
-        estado_txt = " · ANULADA" if self.venta["anulada"] else ""
+        simbolo, decimales = _moneda_y_decimales(db)
+        total_txt = formato_moneda(self.venta.get("total", 0), simbolo, decimales)
+        estado_txt = " · ANULADA" if self.venta.get("anulada") else ""
 
         label(self, f"Comprobante — Venta #{venta_id}", size=18, bold=True).pack(
             anchor="w", padx=20, pady=(16, 2)
         )
         label(
             self,
-            f"Total: {total_txt}  ·  {self.venta['medio_pago']}{estado_txt}",
+            f"Total: {total_txt}  ·  {self.venta.get('medio_pago', '')}{estado_txt}",
             size=13, muted=True,
         ).pack(anchor="w", padx=20, pady=(0, 12))
 
@@ -194,6 +254,8 @@ class TicketDialog(Modal):
         self._refrescar_resumen_local()
 
     def _refrescar_resumen_local(self):
+        if self._cerrado:
+            return
         cfg = _config_pdf(self.app.db)
         partes = [cfg["nombre_local"] or "Mi Local"]
         if cfg["local_direccion"]:
@@ -208,13 +270,13 @@ class TicketDialog(Modal):
         DatosComprobanteDialog(
             self.app,
             al_guardar=self._refrescar_resumen_local,
-            al_cerrar=lambda: self.grab_set() if self.winfo_exists() else None,
+            al_cerrar=lambda: _recuperar_grab(self),
         )
 
     def _generar(self, elegir_ruta: bool):
-        fmt = FORMATOS_TICKET[self.formato.get()]
-        if self.recordar.get():
-            self.app.db.guardar_ajustes(ticket_formato=fmt)
+        if self.venta is None:
+            return
+        fmt = FORMATOS_TICKET.get(self.formato.get(), "80mm")
         destino: Path | None = None
         if elegir_ruta:
             sugerido = f"ticket_{self.venta_id:06d}_{fmt}.pdf"
@@ -227,21 +289,38 @@ class TicketDialog(Modal):
                 filetypes=[("PDF", "*.pdf")],
             )
             if not elegido:
-                self.grab_set()
+                _recuperar_grab(self)
                 return
-            destino = Path(elegido)
+            destino = _asegurar_pdf(elegido)
         try:
             ruta = generar_ticket_pdf(
                 self.venta, _config_pdf(self.app.db), ruta=destino, formato=fmt
             )
-            abrir_archivo(ruta)
-        except Exception as error:
-            toast(self, str(error), "error")
+        except PermissionError:
+            toast(
+                self,
+                "No se pudo escribir el PDF. Cerralo si está abierto en otro programa o elegí otro nombre.",
+                "error",
+            )
+            _recuperar_grab(self)
             return
-        toast(self.app, f"PDF listo: {ruta.name}")
+        except Exception as error:
+            registrar_error(repr(error))
+            toast(self, str(error), "error")
+            _recuperar_grab(self)
+            return
+
+        if self.recordar.get():
+            try:
+                self.app.db.guardar_ajustes(ticket_formato=fmt)
+            except Exception as err:
+                registrar_error(repr(err))
+
+        _abrir_pdf_seguro(self.app, ruta, f"PDF listo: {ruta.name}")
         self.destroy()
 
     def destroy(self):
+        self._cerrado = True
         cb = self._al_cerrar
         self._al_cerrar = None
         super().destroy()
@@ -255,11 +334,14 @@ class EtiquetasDialog(Modal):
 
     def __init__(self, app, al_cerrar=None):
         super().__init__(app, "Etiquetas y carteles de góndola (PDF)")
+        self.resizable(True, True)
+        self.minsize(780, 500)
         self.app = app
         self._al_cerrar = al_cerrar
+        self._cerrado = False
         self._espera = None
         self._productos: list[dict] = app.db.productos()
-        self._promos_mapa = app.db.promos_activas_mapa()
+        self._promos_mapa = app.db.promos_activas_mapa() or {}
         self._seleccion: dict[int, int] = {}
         self._filas_visibles: list[tuple[dict, ctk.BooleanVar, ctk.CTkEntry]] = []
 
@@ -421,18 +503,49 @@ class EtiquetasDialog(Modal):
             size=11, muted=True, wraplength=300, justify="left",
         ).pack(anchor="w", pady=(12, 0))
 
-    def _programar_filtro(self, _evento=None):
-        if self._espera:
-            self.after_cancel(self._espera)
-        self._espera = self.after(150, self._filtrar)
+    def _cancelar_espera(self):
+        if self._espera is not None:
+            try:
+                self.after_cancel(self._espera)
+            except TclError:
+                pass
+            self._espera = None
 
-    def _sincronizar_visibles(self):
+    def _programar_filtro(self, _evento=None):
+        self._cancelar_espera()
+        if self._cerrado:
+            return
+        try:
+            self._espera = self.after(150, self._filtrar)
+        except TclError:
+            self._espera = None
+
+    @staticmethod
+    def _parse_cant_campo(texto: str, estricto: bool = False) -> int:
+        limpio = (texto or "").strip()
+        if not limpio:
+            if estricto:
+                raise ValueError("Ingresá una cantidad válida")
+            return 1
+        c = parse_entero(limpio)
+        if c < 1:
+            if estricto:
+                raise ValueError("La cantidad debe ser 1 o mayor")
+            return 1
+        return c
+
+    def _sincronizar_visibles(self, estricto: bool = False):
         for prod, var, e_cant in self._filas_visibles:
             pid = prod["id"]
             if var.get():
                 try:
-                    c = max(1, parse_entero(e_cant.get().strip() or "1"))
+                    c = self._parse_cant_campo(e_cant.get(), estricto=estricto)
                 except ValueError:
+                    if estricto:
+                        nom = recortar(prod.get("nombre") or f"#{pid}", 30)
+                        raise ValueError(
+                            f"Cantidad inválida en «{nom}»: debe ser un entero mayor o igual a 1."
+                        ) from None
                     c = 1
                 self._seleccion[pid] = c
             else:
@@ -440,7 +553,15 @@ class EtiquetasDialog(Modal):
 
     def _filtrar(self):
         self._espera = None
-        self._sincronizar_visibles()
+        if self._cerrado:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except TclError:
+            return
+
+        self._sincronizar_visibles(estricto=False)
         for child in self.lista.winfo_children():
             child.destroy()
         self._filas_visibles.clear()
@@ -449,15 +570,16 @@ class EtiquetasDialog(Modal):
         tokens = normalizar(self.busqueda.get()).split()
         filtrados = [
             p for p in self._productos
-            if (cat == self.TODAS or p["categoria"] == cat)
+            if (cat == self.TODAS or (p.get("categoria") or "") == cat)
             and all(
-                t in normalizar(f"{p['nombre']} {p['codigo']} {p['categoria']}")
+                t in normalizar(
+                    f"{p.get('nombre') or ''} {p.get('codigo') or ''} {p.get('categoria') or ''}"
+                )
                 for t in tokens
             )
         ]
 
-        db = self.app.db
-        simbolo, decimales = db.ajuste("moneda"), int(db.ajuste("decimales"))
+        simbolo, decimales = _moneda_y_decimales(self.app.db)
         visibles = filtrados[:MAX_FILAS_SELECTOR]
         for idx, p in enumerate(visibles):
             pid = p["id"]
@@ -466,14 +588,13 @@ class EtiquetasDialog(Modal):
             fila.grid_columnconfigure(0, weight=1)
 
             var = ctk.BooleanVar(value=pid in self._seleccion)
-            nom = recortar(p["nombre"], 32)
+            nom = recortar(p.get("nombre") or "Sin nombre", 32)
             if pid in self._promos_mapa:
                 nom += " 🏷"
-            p_txt = formato_moneda(p["precio"], simbolo, decimales)
+            p_txt = formato_moneda(p.get("precio") or 0, simbolo, decimales)
             chk = ctk.CTkCheckBox(
                 fila, text=f"{nom}  ·  {p_txt}",
                 variable=var, font=T.font(12), text_color=T.TEXT, fg_color=T.ACCENT,
-                command=lambda p_id=pid, v=var, e=None: self._toggle_row(p_id, v),
             )
             chk.grid(row=0, column=0, sticky="w", padx=(8, 4), pady=5)
 
@@ -502,7 +623,7 @@ class EtiquetasDialog(Modal):
             c = 1
             if e_cant is not None:
                 try:
-                    c = max(1, parse_entero(e_cant.get().strip() or "1"))
+                    c = self._parse_cant_campo(e_cant.get(), estricto=False)
                 except ValueError:
                     c = 1
             self._seleccion[pid] = c
@@ -527,27 +648,28 @@ class EtiquetasDialog(Modal):
         for prod, var, e_cant in self._filas_visibles:
             var.set(True)
             try:
-                c = max(1, parse_entero(e_cant.get().strip() or "1"))
+                c = self._parse_cant_campo(e_cant.get(), estricto=False)
             except ValueError:
                 c = 1
             self._seleccion[prod["id"]] = c
         self._actualizar_contador()
 
     def _usar_stock(self):
-        self._sincronizar_visibles()
+        self._sincronizar_visibles(estricto=False)
         cambiados = 0
         for prod, var, e_cant in self._filas_visibles:
-            if var.get() and prod["stock"] is not None and prod["stock"] > 0:
-                cant = int(prod["stock"])
+            stock = prod.get("stock")
+            if var.get() and isinstance(stock, (int, float)) and stock > 0:
+                cant = max(1, int(stock))
                 e_cant.delete(0, "end")
                 e_cant.insert(0, str(cant))
                 self._seleccion[prod["id"]] = cant
                 cambiados += 1
         self._actualizar_contador()
         if cambiados:
-            toast(self, f"Stock copiado a {cambiados} producto(s)")
+            toast(self, f"Stock copiado a {cambiados} producto(s) visible(s)")
         else:
-            toast(self, "Marcá productos con stock numérico > 0", "error")
+            toast(self, "Marcá productos visibles con stock numérico mayor a 0", "error")
 
     def _desmarcar_todo(self):
         self._seleccion.clear()
@@ -561,13 +683,18 @@ class EtiquetasDialog(Modal):
         self.lbl_sel.configure(text=f"{n_prod} prod. · {n_etq} u.")
 
     def _generar(self, elegir_ruta: bool):
-        self._sincronizar_visibles()
+        es_etiquetas = self.pestanas.get() == "Etiquetas"
+        try:
+            self._sincronizar_visibles(estricto=es_etiquetas)
+        except ValueError as err:
+            toast(self, str(err), "error")
+            return
+
         if not self._seleccion:
             toast(self, "Marcá al menos un producto de la lista", "error")
             return
 
         mapa_prod = {p["id"]: p for p in self._productos}
-        es_etiquetas = self.pestanas.get() == "Etiquetas"
 
         destino: Path | None = None
         if elegir_ruta:
@@ -582,29 +709,37 @@ class EtiquetasDialog(Modal):
                 filetypes=[("PDF", "*.pdf")],
             )
             if not elegido:
-                self.grab_set()
+                _recuperar_grab(self)
                 return
-            destino = Path(elegido)
+            destino = _asegurar_pdf(elegido)
 
         cfg = _config_pdf(self.app.db)
         try:
             if es_etiquetas:
                 raw_slot = self.etq_inicio.get().strip() or "1"
                 try:
-                    inicio_slot = max(1, parse_entero(raw_slot))
+                    inicio_slot = parse_entero(raw_slot)
                 except ValueError:
                     raise ValueError("El casillero inicial debe ser un número entero") from None
+                if inicio_slot < 1:
+                    raise ValueError("El casillero inicial debe ser 1 o mayor")
+
                 items = [
                     (mapa_prod[pid], cant)
                     for pid, cant in self._seleccion.items()
                     if pid in mapa_prod and cant > 0
                 ]
+                if not items:
+                    raise ValueError("No hay productos válidos seleccionados para imprimir.")
+
+                preset_etq = self._map_etq.get(self.etq_preset.get(), "mediana")
+                tipo_cod = CODIGOS_ETIQUETA.get(self.etq_codigo.get(), "code128")
                 ruta = generar_etiquetas_pdf(
                     items=items,
                     config=cfg,
                     ruta=destino,
-                    preset=self._map_etq[self.etq_preset.get()],
-                    tipo_codigo=CODIGOS_ETIQUETA[self.etq_codigo.get()],
+                    preset=preset_etq,
+                    tipo_codigo=tipo_cod,
                     mostrar_precio=bool(self.etq_precio.get()),
                     mostrar_codigo=bool(self.etq_texto_cod.get()),
                     borde_corte=bool(self.etq_borde.get()),
@@ -612,25 +747,41 @@ class EtiquetasDialog(Modal):
                 )
             else:
                 prods = [mapa_prod[pid] for pid in self._seleccion if pid in mapa_prod]
+                if not prods:
+                    raise ValueError("No hay productos válidos seleccionados para imprimir.")
+
+                preset_car = self._map_car.get(self.car_preset.get(), "gondola")
                 ruta = generar_carteles_pdf(
                     productos=prods,
                     promos_mapa=self._promos_mapa,
                     config=cfg,
                     ruta=destino,
-                    preset=self._map_car[self.car_preset.get()],
+                    preset=preset_car,
                     mostrar_promo=bool(self.car_promo.get()),
                     mostrar_codigo_barras=bool(self.car_qr.get()),
                     mostrar_sku=bool(self.car_sku.get()),
                     mostrar_fecha=bool(self.car_fecha.get()),
                     titulo_banner=self.car_banner.get().strip(),
                 )
-            abrir_archivo(ruta)
-        except Exception as error:
-            toast(self, str(error), "error")
+        except PermissionError:
+            toast(
+                self,
+                "No se pudo escribir el PDF. Cerralo si está abierto en otro programa o elegí otro nombre.",
+                "error",
+            )
+            _recuperar_grab(self)
             return
-        toast(self.app, f"PDF listo: {ruta.name}")
+        except Exception as error:
+            registrar_error(repr(error))
+            toast(self, str(error), "error")
+            _recuperar_grab(self)
+            return
+
+        _abrir_pdf_seguro(self, ruta, f"PDF listo: {ruta.name}")
 
     def destroy(self):
+        self._cerrado = True
+        self._cancelar_espera()
         cb = self._al_cerrar
         self._al_cerrar = None
         super().destroy()
