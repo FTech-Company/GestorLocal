@@ -1,4 +1,6 @@
 """Formulario de producto, compartido por Carga Rápida y por la edición."""
+import math
+
 import customtkinter as ctk
 
 from ui import theme as T
@@ -88,8 +90,11 @@ class ProductForm(ctk.CTkFrame):
                         raise ValueError("es obligatorio")
                     return None
                 valor = conversor(texto)
-                if isinstance(valor, float) and valor < 0:
-                    raise ValueError("no puede ser negativo")
+                if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+                    if not math.isfinite(valor):
+                        raise ValueError("debe ser un número válido")
+                    if valor < 0:
+                        raise ValueError("no puede ser negativo")
                 return valor
             except ValueError as error:
                 campo.focus_set()
@@ -129,20 +134,21 @@ class ProductForm(ctk.CTkFrame):
         if not texto:
             return None
         try:
-            return parse_numero(texto, self.app.db.ajuste("moneda"))
+            valor = parse_numero(texto, self.app.db.ajuste("moneda"))
+            return valor if math.isfinite(valor) else None
         except ValueError:
             return None
 
-    def _actualizar_margen(self, _evento=None):
+    def _actualizar_margen(self, _event=None):
         simbolo = self.app.db.ajuste("moneda")
         decimales = int(self.app.db.ajuste("decimales"))
         precio = self._parsear(self.precio)
         costo = self._parsear(self.costo)
-        if precio is None or not costo:
+        if precio is None or not costo or costo <= 0:
             self.margen_txt.configure(text="Ganancia: —", text_color=T.MUTED)
             return
         ganancia = precio - costo
-        margen = (ganancia / costo) * 100 if costo else 0
+        margen = (ganancia / costo) * 100
         color = T.ESTADOS["sin"][2] if ganancia < 0 else T.TEXT
         self.margen_txt.configure(
             text=f"{formato_moneda(ganancia, simbolo, decimales)}  ({margen:+.1f} % sobre costo)",
@@ -153,7 +159,7 @@ class ProductForm(ctk.CTkFrame):
         """El user escribió el %: calculo precio de venta a partir del costo."""
         porcentaje = self._parsear(self.margen_pct)
         costo = self._parsear(self.costo)
-        if porcentaje is None or not costo:
+        if porcentaje is None or not costo or costo <= 0:
             self._actualizar_margen()
             return
         nuevo = redondear(costo * (1 + porcentaje / 100), int(self.app.db.ajuste("decimales")))

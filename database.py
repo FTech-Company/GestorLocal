@@ -387,6 +387,12 @@ class Database:
                 [(k, str(v)) for k, v in valores.items()],
             )
 
+    def _decimales(self) -> int:
+        try:
+            return max(0, int(self.ajuste("decimales")))
+        except (TypeError, ValueError):
+            return int(AJUSTES_INICIALES["decimales"])
+
     @property
     def umbral(self) -> int:
         try:
@@ -396,7 +402,7 @@ class Database:
 
     # ---------- formateo interno para historial ----------
     def _fmt_precio(self, valor: float) -> str:
-        return formato_moneda(valor, self.ajuste("moneda"), int(self.ajuste("decimales")))
+        return formato_moneda(valor, self.ajuste("moneda"), self._decimales())
 
     def _fmt_costo(self, valor: float) -> str:
         return self._fmt_precio(valor) if valor else "—"
@@ -486,7 +492,7 @@ class Database:
     def ventas_por_rango_dias(self, dias: int = 7) -> list[dict]:
         """Serie diaria continua de ventas activas para los últimos `dias` días."""
         n = max(1, int(dias))
-        decimales = int(self.ajuste("decimales"))
+        decimales = self._decimales()
         hoy = datetime.now().date()
         inicio = hoy - timedelta(days=n - 1)
         filas = self.conn.execute(
@@ -516,7 +522,7 @@ class Database:
 
     def mas_vendidos(self, dias: int = 30, limite: int = 10) -> list[dict]:
         """Ranking de productos más vendidos en ventas activas."""
-        decimales = int(self.ajuste("decimales"))
+        decimales = self._decimales()
         params: list = []
         filtro = ""
         if dias and int(dias) > 0:
@@ -701,12 +707,15 @@ class Database:
 
     # ---------- promos y precio por cantidad ----------
     @staticmethod
-    def _validar_promo(datos: dict) -> dict:
+    def _validar_promo(datos: dict, decimales: int | None = None) -> dict:
         tipo = str(datos.get("tipo") or "").strip()
         if tipo not in TIPOS_PROMO:
             raise ValueError("Tipo de promo inválido")
+        raw_min = datos.get("cantidad_min")
+        if isinstance(raw_min, bool):
+            raise ValueError("La cantidad mínima debe ser un número entero")
         try:
-            c_min = int(datos.get("cantidad_min"))
+            c_min = int(raw_min)
         except (TypeError, ValueError):
             raise ValueError("La cantidad mínima debe ser un número entero") from None
         if c_min < 2:
@@ -716,8 +725,11 @@ class Database:
         p_esp = None
         pct = None
         if tipo == "nxm":
+            raw_paga = datos.get("cantidad_paga")
+            if isinstance(raw_paga, bool):
+                raise ValueError("Indicá cuántas unidades paga el cliente")
             try:
-                c_paga = int(datos.get("cantidad_paga"))
+                c_paga = int(raw_paga)
             except (TypeError, ValueError):
                 raise ValueError("Indicá cuántas unidades paga el cliente") from None
             if not (1 <= c_paga < c_min):
@@ -726,16 +738,24 @@ class Database:
                 )
         elif tipo == "precio_cantidad":
             try:
-                p_esp = redondear(float(datos.get("precio_especial")))
+                p_esp_raw = float(datos.get("precio_especial"))
             except (TypeError, ValueError):
                 raise ValueError("Indicá un precio especial válido") from None
-            if p_esp < 0:
-                raise ValueError("El precio especial no puede ser negativo")
+            if not math.isfinite(p_esp_raw) or p_esp_raw < 0:
+                raise ValueError("Indicá un precio especial válido y no negativo")
+            p_esp = (
+                redondear(p_esp_raw)
+                if decimales is None
+                else redondear(p_esp_raw, decimales)
+            )
         elif tipo == "descuento_cantidad":
             try:
-                pct = redondear(float(datos.get("descuento_pct")), 2)
+                pct_raw = float(datos.get("descuento_pct"))
             except (TypeError, ValueError):
                 raise ValueError("Indicá un porcentaje de descuento válido") from None
+            if not math.isfinite(pct_raw):
+                raise ValueError("Indicá un porcentaje de descuento válido")
+            pct = redondear(pct_raw, 2)
             if not (0 < pct <= 100):
                 raise ValueError("El porcentaje debe ser mayor a 0 y hasta 100")
 
@@ -777,7 +797,8 @@ class Database:
         p = self.producto(int(producto_id))
         if p is None:
             raise ValueError("El producto no existe")
-        d = self._validar_promo(datos)
+        decimales = self._decimales()
+        d = self._validar_promo(datos, decimales=decimales)
         with self.conn:
             pid_promo = self.conn.execute(
                 """INSERT INTO promos
@@ -789,7 +810,7 @@ class Database:
                     d["cantidad_paga"], d["precio_especial"], d["descuento_pct"], d["activa"],
                 ),
             ).lastrowid
-            tag = etiqueta_promo(d, self.ajuste("moneda"), int(self.ajuste("decimales")))
+            tag = etiqueta_promo(d, self.ajuste("moneda"), decimales)
             self._registrar_movimiento(
                 p["id"], p["nombre"], "ajuste", "—",
                 f"Promo: {d['nombre'] + ' · ' if d['nombre'] else ''}{tag}",
@@ -810,7 +831,7 @@ class Database:
                 "UPDATE promos SET activa = ? WHERE id = ?",
                 (int(bool(activa)), int(promo_id)),
             )
-            tag = etiqueta_promo(dict(fila), self.ajuste("moneda"), int(self.ajuste("decimales")))
+            tag = etiqueta_promo(dict(fila), self.ajuste("moneda"), self._decimales())
             self._registrar_movimiento(
                 fila["producto_id"], fila["producto_nombre"], "ajuste",
                 f"Promo {tag}: {'Activa' if fila['activa'] else 'Pausada'}",
@@ -828,7 +849,7 @@ class Database:
             if fila is None:
                 return
             self.conn.execute("DELETE FROM promos WHERE id = ?", (int(promo_id),))
-            tag = etiqueta_promo(dict(fila), self.ajuste("moneda"), int(self.ajuste("decimales")))
+            tag = etiqueta_promo(dict(fila), self.ajuste("moneda"), self._decimales())
             self._registrar_movimiento(
                 fila["producto_id"], fila["producto_nombre"], "ajuste",
                 f"Promo {tag}", "Eliminada", "Baja de promo",
@@ -929,9 +950,13 @@ class Database:
             raise ValueError("El nombre del combo es obligatorio")
         if not items:
             raise ValueError("Agregá al menos un producto al combo")
-        precio_r = redondear(float(precio or 0))
-        if precio_r < 0:
-            raise ValueError("El precio del combo no puede ser negativo")
+        try:
+            precio_raw = float(precio or 0)
+        except (TypeError, ValueError):
+            raise ValueError("El precio del combo debe ser un número válido") from None
+        if not math.isfinite(precio_raw) or precio_raw < 0:
+            raise ValueError("El precio del combo debe ser un número válido y no negativo")
+        precio_r = redondear(precio_raw, self._decimales())
         if codigo_l and self.buscar_por_codigo(codigo_l) is not None:
             raise ValueError("Ese código ya pertenece a un producto individual")
 
@@ -1114,7 +1139,7 @@ class Database:
         if not items and not combos:
             raise ValueError("El carrito está vacío")
         simbolo = self.ajuste("moneda")
-        decimales = int(self.ajuste("decimales"))
+        decimales = self._decimales()
         if descuento_tipo not in ("pct", "monto"):
             raise ValueError("Tipo de descuento inválido")
         try:
@@ -1219,13 +1244,17 @@ class Database:
             # Normalizar y validar tramos de pago (único o mixto)
             if pagos is None:
                 medio_ind = _texto(medio_pago) or "Efectivo"
-                rec_ind = float(recargo_pct or 0)
-                if rec_ind < 0:
+                try:
+                    rec_ind = float(recargo_pct or 0)
+                    cuotas_ind = max(1, int(cuotas or 1)) if medio_ind == "Crédito" else 1
+                except (TypeError, ValueError):
+                    raise ValueError("El recargo y las cuotas deben ser numéricos") from None
+                if not math.isfinite(rec_ind) or rec_ind < 0:
                     raise ValueError("El recargo no puede ser negativo")
                 legs_entrada = [{
                     "medio_pago": medio_ind,
                     "monto_base": base,
-                    "cuotas": max(1, int(cuotas or 1)) if medio_ind == "Crédito" else 1,
+                    "cuotas": cuotas_ind,
                     "recargo_pct": rec_ind if medio_ind == "Crédito" else 0.0,
                 }]
             else:
@@ -1242,8 +1271,9 @@ class Database:
                 try:
                     m_base_raw = float(raw.get("monto_base") or 0)
                     r_pct = float(raw.get("recargo_pct") or 0) if m_pago == "Crédito" else 0.0
+                    c_n = max(1, int(raw.get("cuotas") or 1)) if m_pago == "Crédito" else 1
                 except (TypeError, ValueError):
-                    raise ValueError("Los montos y recargos de pago deben ser numéricos") from None
+                    raise ValueError("Los montos, cuotas y recargos de pago deben ser numéricos") from None
                 if not math.isfinite(m_base_raw) or not math.isfinite(r_pct):
                     raise ValueError("Los montos y recargos de pago deben ser finitos")
                 m_base = redondear(m_base_raw, decimales)
@@ -1253,7 +1283,6 @@ class Database:
                     raise ValueError("Cada medio de pago debe tener un monto mayor a 0")
                 if r_pct < 0:
                     raise ValueError("El recargo no puede ser negativo")
-                c_n = max(1, int(raw.get("cuotas") or 1)) if m_pago == "Crédito" else 1
                 r_monto = redondear(m_base * r_pct / 100, decimales)
                 m_total = redondear(m_base + r_monto, decimales)
                 m_cuota = redondear(m_total / c_n, decimales)
@@ -1301,7 +1330,13 @@ class Database:
                 decimales,
             )
             if efectivo_base > 0 and pagado is not None:
-                efectivo_rec = redondear(float(pagado), decimales)
+                try:
+                    efectivo_rec_raw = float(pagado)
+                except (TypeError, ValueError):
+                    raise ValueError("El monto recibido en efectivo debe ser numérico") from None
+                if not math.isfinite(efectivo_rec_raw):
+                    raise ValueError("El monto recibido en efectivo debe ser un número válido")
+                efectivo_rec = redondear(efectivo_rec_raw, decimales)
                 if efectivo_rec < efectivo_base:
                     raise ValueError(
                         "El monto recibido no cubre la parte a pagar en efectivo"
@@ -1522,7 +1557,7 @@ class Database:
 
     def resumen_ventas(self, periodo: str = "dia", referencia: str | None = None) -> dict:
         """Resumen de ventas por 'dia', 'mes' o 'todo' desglosado por venta_pagos."""
-        decimales = int(self.ajuste("decimales"))
+        decimales = self._decimales()
         if periodo == "dia":
             ref = referencia or datetime.now().strftime("%Y-%m-%d")
             filtro = "substr(fecha, 1, 10) = ?"
@@ -1638,7 +1673,7 @@ class Database:
 
     # ---------- altas y cambios ----------
     @staticmethod
-    def _limpiar(datos: dict) -> dict:
+    def _limpiar(datos: dict, decimales: int | None = None) -> dict:
         try:
             precio_raw = float(datos.get("precio") or 0)
             costo_raw = float(datos.get("costo") or 0)
@@ -1646,12 +1681,14 @@ class Database:
             raise ValueError("El precio y el costo deben ser números válidos") from None
         if not math.isfinite(precio_raw) or not math.isfinite(costo_raw):
             raise ValueError("El precio y el costo deben ser números finitos")
+        precio_r = redondear(precio_raw) if decimales is None else redondear(precio_raw, decimales)
+        costo_r = redondear(costo_raw) if decimales is None else redondear(costo_raw, decimales)
         limpio = {
             "codigo": normalizar_codigo(datos.get("codigo")),
             "nombre": _texto(datos.get("nombre")),
             "categoria": _texto(datos.get("categoria")),
-            "precio": redondear(precio_raw),
-            "costo": redondear(costo_raw),
+            "precio": precio_r,
+            "costo": costo_r,
             "stock": _validar_entero_opcional(datos.get("stock"), "El stock"),
             "stock_min": _validar_entero_opcional(datos.get("stock_min"), "El stock mínimo"),
             "disponible": int(bool(datos.get("disponible", 1))),
@@ -1688,7 +1725,7 @@ class Database:
             raise ValueError("Hay un valor fuera de rango") from None
 
     def _insertar(self, datos: dict, ejemplo: bool = False, motivo: str = "Alta de producto") -> int:
-        d = self._limpiar(datos)
+        d = self._limpiar(datos, decimales=self._decimales())
         self._validar_codigo_no_combo(d["codigo"])
         columnas = ", ".join(CAMPOS)
         marcas = ", ".join("?" * (len(CAMPOS) + 1))
@@ -1711,7 +1748,8 @@ class Database:
         actual = self.producto(pid)
         if actual is None:
             raise ValueError("El producto ya no existe")
-        d = self._limpiar({**actual, **datos})
+        decimales = self._decimales()
+        d = self._limpiar({**actual, **datos}, decimales=decimales)
         if d["codigo"] != normalizar_codigo(actual["codigo"]):
             self._validar_codigo_no_combo(d["codigo"])
         asignaciones = ", ".join(f"{c} = ?" for c in CAMPOS)
@@ -1721,7 +1759,7 @@ class Database:
         )
 
         nombre = d["nombre"]
-        if redondear(actual["precio"]) != d["precio"]:
+        if redondear(actual["precio"], decimales) != d["precio"]:
             self._registrar_movimiento(
                 pid, nombre, "precio",
                 self._fmt_precio(actual["precio"]),
@@ -1729,7 +1767,7 @@ class Database:
                 motivo or "Edición de precio",
             )
         costo_ant = actual.get("costo") or 0
-        if redondear(costo_ant) != d["costo"]:
+        if redondear(costo_ant, decimales) != d["costo"]:
             self._registrar_movimiento(
                 pid, nombre, "costo",
                 self._fmt_costo(costo_ant),
@@ -1801,6 +1839,11 @@ class Database:
                 pid, actual["nombre"], "ajuste", detalle, "Eliminado", motivo
             )
             self.conn.execute("DELETE FROM promos WHERE producto_id = ?", (pid,))
+            self.conn.execute(
+                "UPDATE combos SET activo = 0 "
+                "WHERE id IN (SELECT combo_id FROM combo_items WHERE producto_id = ?)",
+                (pid,),
+            )
             self.conn.execute("DELETE FROM combo_items WHERE producto_id = ?", (pid,))
             self.conn.execute(
                 "UPDATE combos SET activo = 0 "
@@ -1838,19 +1881,24 @@ class Database:
     def aplicar_precios(
         self, cambios: list[tuple[int, float]], motivo: str = "Ajuste masivo %"
     ) -> None:
+        decimales = self._decimales()
         with self.conn:
             for pid, nuevo in cambios:
                 actual = self.producto(pid)
                 if actual is None:
                     continue
-                nuevo_r = redondear(nuevo)
-                if nuevo_r < 0:
-                    raise ValueError("El precio no puede ser negativo")
+                try:
+                    nuevo_raw = float(nuevo)
+                except (TypeError, ValueError):
+                    raise ValueError("El precio debe ser un número válido") from None
+                if not math.isfinite(nuevo_raw) or nuevo_raw < 0:
+                    raise ValueError("El precio debe ser un número válido y no negativo")
+                nuevo_r = redondear(nuevo_raw, decimales)
                 self.conn.execute(
                     "UPDATE productos SET precio = ?, es_ejemplo = 0 WHERE id = ?",
                     (nuevo_r, pid),
                 )
-                if redondear(actual["precio"]) != nuevo_r:
+                if redondear(actual["precio"], decimales) != nuevo_r:
                     self._registrar_movimiento(
                         pid, actual["nombre"], "precio",
                         self._fmt_precio(actual["precio"]),
@@ -1868,6 +1916,14 @@ class Database:
             self.conn.execute(
                 "DELETE FROM promos WHERE producto_id IN "
                 "(SELECT id FROM productos WHERE es_ejemplo = 1)"
+            )
+            self.conn.execute(
+                "UPDATE combos SET activo = 0 "
+                "WHERE id IN ("
+                "    SELECT ci.combo_id FROM combo_items ci "
+                "    JOIN productos p ON p.id = ci.producto_id "
+                "    WHERE p.es_ejemplo = 1"
+                ")"
             )
             self.conn.execute(
                 "DELETE FROM combo_items WHERE producto_id IN "

@@ -10,7 +10,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 APP_NAME = "GestorLocal"
-APP_VERSION = "2.3.2"
+APP_VERSION = "2.3.3"
 GITHUB_REPO = "FTech-Company/GestorLocal"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 DB_NAME = "gestor.db"
