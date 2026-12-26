@@ -4839,3 +4839,36 @@ Traceback (most recent call last):
            ~~~~~~~~~^^^^^^^
 TypeError: ProductForm._actualizar_margen() takes 1 positional argument but 2 were given
 
+--- 2026-12-25 16:04:47 ---
+Traceback (most recent call last):
+  File "C:\Proyectos\GestorLocal_v2\main.py", line 10, in main
+    from ui.app import App
+  File "C:\Proyectos\GestorLocal_v2\ui\app.py", line 4, in <module>
+    import customtkinter as ctk
+ModuleNotFoundError: No module named 'customtkinter'
+
+--- 2026-12-25 16:11:45 ---
+Traceback (most recent call last):
+  File "C:\Proyectos\GestorLocal_v2\main.py", line 10, in main
+    from ui.app import App
+  File "C:\Proyectos\GestorLocal_v2\ui\app.py", line 4, in <module>
+    import customtkinter as ctk
+ModuleNotFoundError: No module named 'customtkinter'
+
+--- 2026-12-26 16:03:31 | v2.3.3 ---
+Traceback (most recent call last):
+  File "C:\Proyectos\GestorLocal_v2\main.py", line 59, in main
+    from ui.app import App
+  File "C:\Proyectos\GestorLocal_v2\ui\app.py", line 5, in <module>
+    import customtkinter as ctk
+ModuleNotFoundError: No module named 'customtkinter'
+
+--- 2026-12-26 16:52:40 | v2.3.3 ---
+Traceback (most recent call last):
+  File "C:\Proyectos\GestorLocal_v2\main.py", line 59, in main
+    from ui.app import App
+  File "C:\Proyectos\GestorLocal_v2\ui\app.py", line 758
+    ```
+    ^
+SyntaxError: invalid syntax
+

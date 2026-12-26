@@ -36,6 +36,13 @@ def rango_periodo(clave: str) -> tuple[str, str]:
     return "", ""
 
 
+def _decimales(db) -> int:
+    try:
+        return max(0, int(db.ajuste("decimales") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _exigir_openpyxl() -> None:
     if not OPENPYXL_OK:
         raise RuntimeError(
@@ -178,11 +185,30 @@ def _filas_movimientos(movs: list[dict]) -> tuple[list[str], list[list]]:
 def _escribir_csv(ruta: Path, headers: list[str], filas: list[list], decimales: int) -> Path:
     ruta = Path(ruta)
     ruta.parent.mkdir(parents=True, exist_ok=True)
-    with open(ruta, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f, delimiter=";")
-        w.writerow(headers)
-        for fila in filas:
-            w.writerow([_fmt_csv_val(v, decimales) for v in fila])
+    temporal = ruta.with_name(f"{ruta.name}.part")
+    try:
+        with open(temporal, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(headers)
+            for fila in filas:
+                w.writerow([_fmt_csv_val(v, decimales) for v in fila])
+        temporal.replace(ruta)
+    except Exception:
+        temporal.unlink(missing_ok=True)
+        raise
+    return ruta
+
+
+def _guardar_workbook_atomico(wb, ruta: Path) -> Path:
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    temporal = ruta.with_name(f"{ruta.name}.part")
+    try:
+        wb.save(temporal)
+        temporal.replace(ruta)
+    except Exception:
+        temporal.unlink(missing_ok=True)
+        raise
     return ruta
 
 
@@ -228,7 +254,9 @@ def _escribir_hoja_xlsx(
             cell = ws.cell(row=r_tot, column=col_idx, value=val)
             cell.fill = fill_tot
             cell.font = font_tot
-            if col_idx in cols_moneda and isinstance(val, (int, float)):
+            if isinstance(val, str) and val.startswith("="):
+                cell.data_type = "s"
+            elif col_idx in cols_moneda and isinstance(val, (int, float)):
                 cell.number_format = fmt_mon
 
     for col_idx, header in enumerate(headers, start=1):
@@ -248,9 +276,8 @@ def exportar_ventas_xlsx(
     hasta: str = "",
     incluir_anuladas: bool = True,
 ) -> tuple[Path, dict]:
-    """Exporta Ventas, Detalle de ítems y Pagos en un único archivo .xlsx."""
     _exigir_openpyxl()
-    decimales = int(db.ajuste("decimales"))
+    decimales = _decimales(db)
     ventas = db.ventas_para_exportar(desde=desde, hasta=hasta, incluir_anuladas=incluir_anuladas)
     items = db.venta_items_para_exportar(desde=desde, hasta=hasta, incluir_anuladas=incluir_anuladas)
     pagos = db.venta_pagos_para_exportar(desde=desde, hasta=hasta, incluir_anuladas=incluir_anuladas)
@@ -285,20 +312,14 @@ def exportar_ventas_xlsx(
 
     h_i, f_i = _filas_items(items)
     ws_i = wb.create_sheet("Detalle ítems")
-    _escribir_hoja_xlsx(
-        ws_i, h_i, f_i, cols_moneda={8, 9, 10, 12}, decimales=decimales
-    )
+    _escribir_hoja_xlsx(ws_i, h_i, f_i, cols_moneda={8, 9, 10, 12}, decimales=decimales)
 
     h_p, f_p = _filas_pagos(pagos)
     ws_p = wb.create_sheet("Pagos")
-    _escribir_hoja_xlsx(
-        ws_p, h_p, f_p, cols_moneda={6, 9, 10, 11}, cols_pct={8}, decimales=decimales
-    )
+    _escribir_hoja_xlsx(ws_p, h_p, f_p, cols_moneda={6, 9, 10, 11}, cols_pct={8}, decimales=decimales)
 
-    ruta = Path(ruta)
-    ruta.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(ruta)
-    return ruta, {"ventas": len(ventas), "items": len(items), "pagos": len(pagos)}
+    destino = _guardar_workbook_atomico(wb, Path(ruta))
+    return destino, {"ventas": len(ventas), "items": len(items), "pagos": len(pagos)}
 
 
 def exportar_ventas_csv(
@@ -309,8 +330,7 @@ def exportar_ventas_csv(
     hasta: str = "",
     incluir_anuladas: bool = True,
 ) -> tuple[Path, int]:
-    """Exporta 'ventas', 'items' o 'pagos' a un archivo CSV (UTF-8 BOM, ';')."""
-    decimales = int(db.ajuste("decimales"))
+    decimales = _decimales(db)
     if parte == "items":
         datos = db.venta_items_para_exportar(desde=desde, hasta=hasta, incluir_anuladas=incluir_anuladas)
         h, f = _filas_items(datos)
@@ -331,7 +351,6 @@ def exportar_ventas_csv_lote(
     hasta: str = "",
     incluir_anuladas: bool = True,
 ) -> list[Path]:
-    """Genera los 3 archivos CSV (ventas, ítems y pagos) dentro de `carpeta`."""
     sello = datetime.now().strftime("%Y%m%d_%H%M%S")
     carpeta = Path(carpeta)
     carpeta.mkdir(parents=True, exist_ok=True)
@@ -357,10 +376,8 @@ def exportar_historial_xlsx(
     ws = wb.active
     ws.title = "Historial"
     _escribir_hoja_xlsx(ws, h, f)
-    ruta = Path(ruta)
-    ruta.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(ruta)
-    return ruta, len(f)
+    destino = _guardar_workbook_atomico(wb, Path(ruta))
+    return destino, len(f)
 
 
 def exportar_historial_csv(
@@ -370,7 +387,7 @@ def exportar_historial_csv(
     hasta: str = "",
     tipo: str | None = None,
 ) -> tuple[Path, int]:
-    decimales = int(db.ajuste("decimales"))
+    decimales = _decimales(db)
     movs = db.movimientos_para_exportar(desde=desde, hasta=hasta, tipo=tipo)
     h, f = _filas_movimientos(movs)
     _escribir_csv(ruta, h, f, decimales)

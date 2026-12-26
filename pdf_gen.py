@@ -1,4 +1,4 @@
-"""Generación de tickets térmicos, comprobantes A4, etiquetas (Code 128/QR) y carteles PDF."""
+"""Generación de comprobantes PDF (tickets 58/80 mm, A4 unificado, QR fiscal ARCA, Arqueo Z, recibos, pedidos, etiquetas y carteles)."""
 import os
 import re
 import subprocess
@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from database import etiqueta_promo, normalizar_codigo
-from utils import data_dir, formato_moneda
+from utils import data_dir, formatear_numero_comprobante, formato_moneda
 
 try:
     from reportlab.graphics import renderPDF
@@ -16,13 +16,22 @@ try:
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import mm
-    from reportlab.lib.utils import simpleSplit
+    from reportlab.lib.utils import ImageReader, simpleSplit
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfgen import canvas
 
     REPORTLAB_OK = True
 except ImportError:
+    ImageReader = None  # type: ignore[assignment]
     REPORTLAB_OK = False
+
+LEYENDA_NO_FACTURA = "Comprobante interno no válido como factura"
+
+_TIPOS_CBTE_INFO = {
+    1: ("FACTURA A", "COD. 001"),
+    6: ("FACTURA B", "COD. 006"),
+    11: ("FACTURA C", "COD. 011"),
+}
 
 _REEMPLAZOS_PDF = {
     "\u2212": "-",
@@ -61,7 +70,6 @@ def _exigir_reportlab() -> None:
 
 
 def _pdf_txt(valor) -> str:
-    """Normaliza texto para fuentes Type-1 WinAnsi (Helvetica/Courier)."""
     s = str(valor or "")
     for origen, dest in _REEMPLAZOS_PDF.items():
         s = s.replace(origen, dest)
@@ -75,13 +83,88 @@ def _fmt_fecha(iso: str) -> str:
         return _pdf_txt(iso)
 
 
+def _fmt_vto_cae(yyyymmdd: str) -> str:
+    s = str(yyyymmdd or "").strip()
+    if len(s) == 8 and s.isdigit():
+        return f"{s[6:8]}/{s[4:6]}/{s[0:4]}"
+    return _pdf_txt(s)
+
+
+def _datos_fiscales(venta: dict, config: dict) -> dict | None:
+    cae = str(venta.get("arca_cae") or "").strip()
+    if not cae:
+        return None
+    tipo = int(venta.get("arca_tipo_cbte") or 11)
+    titulo, cod = _TIPOS_CBTE_INFO.get(tipo, ("FACTURA C", "COD. 011"))
+    pv = int(venta.get("arca_pto_vta") or 1)
+    nro = int(venta.get("arca_nro_cbte") or venta.get("id") or 1)
+    qr_url = ""
+    try:
+        from arca_client import url_qr_fiscal
+        qr_url = url_qr_fiscal(venta, config)
+    except Exception:
+        qr_url = ""
+    return {
+        "titulo": titulo,
+        "cod": cod,
+        "nro_comp": formatear_numero_comprobante(nro, pv),
+        "cae": cae,
+        "vto": _fmt_vto_cae(venta.get("arca_vto") or ""),
+        "entorno": str(venta.get("arca_entorno") or ""),
+        "qr_url": qr_url,
+    }
+
+
+def _mon_cfg(valor: float, config: dict) -> str:
+    simbolo = config.get("moneda", "$") or "$"
+    try:
+        decimales = max(0, int(config.get("decimales", 0) or 0))
+    except (TypeError, ValueError):
+        decimales = 0
+    return _pdf_txt(formato_moneda(valor, simbolo, decimales))
+
+
+def _nro_comprobante(numero: int, config: dict) -> str:
+    return _pdf_txt(formatear_numero_comprobante(numero, config.get("punto_venta", "0001")))
+
+
 def _tamano_ajuste(
-    texto: str, fuente: str, max_ancho: float, tam_max: float, tam_min: float = 8.0
+    texto: str, fuente: str, max_ancho: float, tam_max: float, tam_min: float = 7.0
 ) -> float:
     tam = float(tam_max)
     while tam > tam_min and pdfmetrics.stringWidth(texto, fuente, tam) > max_ancho:
-        tam -= 0.8
+        tam -= 0.6
     return tam
+
+
+def _cargar_logo(config: dict, max_w: float, max_h: float):
+    if not REPORTLAB_OK or ImageReader is None:
+        return None
+    ruta_txt = str(config.get("local_logo") or "").strip()
+    if not ruta_txt:
+        return None
+    try:
+        ruta = Path(ruta_txt).expanduser()
+        if not ruta.is_file():
+            return None
+        reader = ImageReader(str(ruta))
+        iw, ih = reader.getSize()
+        if iw <= 0 or ih <= 0:
+            return None
+        escala = min(max_w / float(iw), max_h / float(ih))
+        return reader, float(iw) * escala, float(ih) * escala
+    except Exception:
+        return None
+
+
+def _dibujar_logo(c, logo_info, x: float, y: float) -> None:
+    if not logo_info:
+        return
+    reader, lw, lh = logo_info
+    try:
+        c.drawImage(reader, x, y, width=lw, height=lh, preserveAspectRatio=True, mask="auto")
+    except Exception:
+        pass
 
 
 def _valor_codigo(producto: dict) -> tuple[str, bool]:
@@ -139,14 +222,170 @@ def abrir_archivo(ruta: Path) -> None:
         subprocess.Popen(["xdg-open", ruta_s])
 
 
+# ==================== PLANTILLA BASE A4 UNIFICADA ====================
+
+def _a4_dibujar_encabezado(
+    c,
+    config: dict,
+    titulo_doc: str,
+    numero_txt: str,
+    fecha_txt: str = "",
+    leyenda: str = LEYENDA_NO_FACTURA,
+    badge_alerta: str = "",
+    subtitulo_izq: str = "",
+) -> float:
+    pw, ph = A4
+    mx = 16.0 * mm
+    my = 16.0 * mm
+    util = pw - 2 * mx
+    y = ph - my
+
+    box_w = 70.0 * mm
+    box_h = 29.0 * mm
+    bx = pw - mx - box_w
+    by = y - box_h
+    izq_max_w = util - box_w - 6.0 * mm
+
+    logo_info = _cargar_logo(config, max_w=22.0 * mm, max_h=20.0 * mm)
+    if logo_info is not None:
+        _, lw, lh = logo_info
+        _dibujar_logo(c, logo_info, mx, y - lh)
+        x_txt = mx + lw + 4.0 * mm
+        txt_w = max(40.0 * mm, izq_max_w - lw - 4.0 * mm)
+    else:
+        lh = 0.0
+        x_txt = mx
+        txt_w = izq_max_w
+
+    c.setFillColor(colors.HexColor("#0F172A"))
+    nombre_local = _pdf_txt(config.get("nombre_local") or "Mi Local")
+    fs_loc = _tamano_ajuste(nombre_local, "Helvetica-Bold", txt_w, 19.0, 11.0)
+    c.setFont("Helvetica-Bold", fs_loc)
+    c.drawString(x_txt, y - 5.8 * mm, nombre_local)
+
+    y_info = y - 11.5 * mm
+    c.setFillColor(colors.HexColor("#475569"))
+    c.setFont("Helvetica", 8.8)
+    for dato in (
+        config.get("local_direccion") or "",
+        f"Tel: {config['local_telefono']}" if config.get("local_telefono") else "",
+        f"CUIT: {config['local_cuit']}" if config.get("local_cuit") else "",
+        subtitulo_izq,
+    ):
+        txt = _pdf_txt(dato)
+        if txt:
+            for ln in simpleSplit(txt, "Helvetica", 8.8, txt_w) or [txt]:
+                c.drawString(x_txt, y_info, ln)
+                y_info -= 4.2 * mm
+
+    if logo_info is not None:
+        y_info = min(y_info, y - lh - 2.0 * mm)
+
+    c.setFillColor(colors.HexColor("#F8FAFC"))
+    c.setStrokeColor(colors.HexColor("#CBD5E1"))
+    c.setLineWidth(0.8)
+    c.roundRect(bx, by, box_w, box_h, 2.5 * mm, stroke=1, fill=1)
+
+    c.setFillColor(colors.HexColor("#0F172A"))
+    fs_tit = _tamano_ajuste(_pdf_txt(titulo_doc), "Helvetica-Bold", box_w - 6.0 * mm, 9.5, 7.2)
+    c.setFont("Helvetica-Bold", fs_tit)
+    c.drawCentredString(bx + box_w / 2.0, by + box_h - 6.0 * mm, _pdf_txt(titulo_doc))
+
+    nro_limpio = _pdf_txt(numero_txt)
+    fs_nro = _tamano_ajuste(nro_limpio, "Helvetica-Bold", box_w - 6.0 * mm, 12.2, 8.5)
+    c.setFont("Helvetica-Bold", fs_nro)
+    c.drawCentredString(bx + box_w / 2.0, by + box_h - 12.2 * mm, nro_limpio)
+
+    c.setFillColor(colors.HexColor("#475569"))
+    if fecha_txt:
+        c.setFont("Helvetica", 8.0)
+        c.drawCentredString(bx + box_w / 2.0, by + 9.4 * mm, _pdf_txt(fecha_txt))
+
+    ley_limpia = _pdf_txt(leyenda)
+    if ley_limpia:
+        fs_ley = _tamano_ajuste(ley_limpia, "Helvetica", box_w - 6.0 * mm, 6.8, 5.4)
+        c.setFont("Helvetica", fs_ley)
+        c.drawCentredString(bx + box_w / 2.0, by + 4.0 * mm, ley_limpia)
+
+    if badge_alerta:
+        c.setFillColor(colors.HexColor("#DC2626"))
+        c.roundRect(bx, by - 8.0 * mm, box_w, 6.2 * mm, 1.5 * mm, stroke=0, fill=1)
+        c.setFillColor(colors.white)
+        c.setFont("Helvetica-Bold", 8.5)
+        c.drawCentredString(bx + box_w / 2.0, by - 6.2 * mm, _pdf_txt(badge_alerta))
+        return min(y_info, by - 11.0 * mm)
+    return min(y_info, by) - 6.0 * mm
+
+
+def _a4_dibujar_tabla_header(
+    c, cols: list[tuple[str, float, str]], y_top: float, mx: float, util: float
+) -> float:
+    alto_h = 7.5 * mm
+    c.setFillColor(colors.HexColor("#1E293B"))
+    c.rect(mx, y_top - alto_h, util, alto_h, stroke=0, fill=1)
+    c.setFillColor(colors.white)
+    c.setFont("Helvetica-Bold", 8.5)
+    cx = mx
+    for titulo, w, align in cols:
+        t = _pdf_txt(titulo)
+        if align == "center":
+            c.drawCentredString(cx + w / 2.0, y_top - 5.2 * mm, t)
+        elif align == "right":
+            c.drawRightString(cx + w - 2.0 * mm, y_top - 5.2 * mm, t)
+        else:
+            c.drawString(cx + 2.0 * mm, y_top - 5.2 * mm, t)
+        cx += w
+    return y_top - alto_h
+
+
+def _a4_dibujar_pie(
+    c, config: dict, y_pos: float | None = None, leyenda: str = LEYENDA_NO_FACTURA
+) -> None:
+    pw, _ = A4
+    mx = 16.0 * mm
+    my = 16.0 * mm
+    yp = y_pos or (my + 2.0 * mm)
+    pie = _pdf_txt(config.get("ticket_pie") or "")
+    c.setStrokeColor(colors.HexColor("#CBD5E1"))
+    c.setLineWidth(0.6)
+    c.line(mx, yp + 8.0 * mm, pw - mx, yp + 8.0 * mm)
+    c.setFillColor(colors.HexColor("#475569"))
+    if pie:
+        c.setFont("Helvetica-Bold", 8.5)
+        c.drawCentredString(pw / 2.0, yp + 3.5 * mm, pie)
+    c.setFont("Helvetica", 7.2)
+    c.drawCentredString(
+        pw / 2.0, yp - 0.5 * mm,
+        _pdf_txt(f"{leyenda} · Generado por GestorLocal el {datetime.now():%d/%m/%Y %H:%M}"),
+    )
+
+
+def _a4_salto_pagina_tabla(
+    c,
+    config: dict,
+    titulo_cont: str,
+    cols: list[tuple[str, float, str]],
+    mx: float,
+    util: float,
+    leyenda: str = LEYENDA_NO_FACTURA,
+) -> float:
+    _, ph = A4
+    my = 16.0 * mm
+    _a4_dibujar_pie(c, config, leyenda=leyenda)
+    c.showPage()
+    y = ph - my
+    c.setFillColor(colors.HexColor("#0F172A"))
+    c.setFont("Helvetica-Bold", 10.0)
+    c.drawString(mx, y - 4.0 * mm, _pdf_txt(titulo_cont))
+    return _a4_dibujar_tabla_header(c, cols, y - 8.0 * mm, mx, util)
+
+
 # ==================== TICKETS TÉRMICOS 58 / 80 mm ====================
 
 def _generar_ticket_termico(
     venta: dict, config: dict, ruta: Path, ancho_mm: float
 ) -> Path:
     _exigir_reportlab()
-    simbolo = config.get("moneda", "$")
-    decimales = int(config.get("decimales", 0))
     es_58 = ancho_mm <= 60
     ancho = ancho_mm * mm
     margen = (3.5 if es_58 else 4.5) * mm
@@ -157,9 +396,11 @@ def _generar_ticket_termico(
     fs_tot = 10.5 if es_58 else 12.5
     lh = fs * 1.32
     lh_sm = fs_sm * 1.30
+    fiscal = _datos_fiscales(venta, config)
+    nro_comp = fiscal["nro_comp"] if fiscal else _nro_comprobante(venta["id"], config)
 
     def mon(v: float) -> str:
-        return _pdf_txt(formato_moneda(v, simbolo, decimales))
+        return _mon_cfg(v, config)
 
     ops: list[tuple] = []
 
@@ -184,7 +425,14 @@ def _generar_ticket_termico(
     def add_sep():
         ops.append(("sep", 6.0))
 
-    # Encabezado
+    logo_info = _cargar_logo(
+        config,
+        max_w=(24.0 if es_58 else 34.0) * mm,
+        max_h=(14.0 if es_58 else 18.0) * mm,
+    )
+    if logo_info is not None:
+        ops.append(("logo", logo_info, logo_info[2] + 2.5 * mm))
+
     add_wrap(config.get("nombre_local") or "Mi Local", "Helvetica-Bold", fs_tit, "center", fs_tit * 1.25)
     if config.get("local_direccion"):
         add_wrap(config["local_direccion"], "Helvetica", fs_sm, "center", lh_sm)
@@ -194,18 +442,22 @@ def _generar_ticket_termico(
         add_wrap(f"CUIT: {config['local_cuit']}", "Helvetica", fs_sm, "center", lh_sm)
     add_sep()
 
-    add_wrap("COMPROBANTE INTERNO", "Helvetica-Bold", fs, "center", lh)
-    add_wrap("No válido como factura fiscal", "Helvetica", fs_sm, "center", lh_sm)
+    if fiscal:
+        add_wrap(f"{fiscal['titulo']} ({fiscal['cod']})", "Helvetica-Bold", fs, "center", lh)
+        if fiscal["entorno"] == "homo":
+            add_wrap("*** COMPROBANTE DE PRUEBA (HOMOLOGACIÓN) ***", "Helvetica-Bold", fs_sm - 0.5, "center", lh_sm)
+    else:
+        add_wrap("COMPROBANTE INTERNO", "Helvetica-Bold", fs, "center", lh)
+        add_wrap(LEYENDA_NO_FACTURA, "Helvetica", fs_sm, "center", lh_sm)
     if venta.get("anulada"):
         ops.append(("esp", 3.0))
         add_wrap("*** VENTA ANULADA ***", "Helvetica-Bold", fs + 1.0, "center", lh + 2.0)
         if venta.get("fecha_anulacion"):
             add_wrap(_fmt_fecha(venta["fecha_anulacion"]), "Helvetica", fs_sm, "center", lh_sm)
     ops.append(("esp", 2.0))
-    add_par(f"Ticket #{venta['id']}", _fmt_fecha(venta["fecha"]), "Helvetica", fs_sm, lh_sm)
+    add_par(f"N° {nro_comp}", _fmt_fecha(venta["fecha"]), "Helvetica", fs_sm, lh_sm)
     add_sep()
 
-    # Detalle de ítems
     add_par("PRODUCTO", "IMPORTE", "Helvetica-Bold", fs_sm, lh_sm + 1.0)
     ops.append(("esp", 1.5))
     for item in venta.get("items") or []:
@@ -219,7 +471,6 @@ def _generar_ticket_termico(
 
     add_sep()
 
-    # Totales
     if (venta.get("descuento_promos") or 0) > 0:
         add_par("Ahorro promos", f"-{mon(venta['descuento_promos'])}", "Helvetica", fs_sm, lh_sm)
     add_par("Subtotal", mon(venta["subtotal"]), "Helvetica", fs, lh)
@@ -239,7 +490,6 @@ def _generar_ticket_termico(
     add_par("TOTAL", mon(venta["total"]), "Helvetica-Bold", fs_tot, fs_tot * 1.25)
     add_sep()
 
-    # Pagos
     pagos = venta.get("pagos") or []
     if len(pagos) > 1:
         add_wrap("Medios de pago:", "Helvetica-Bold", fs_sm, "left", lh_sm)
@@ -268,24 +518,40 @@ def _generar_ticket_termico(
         add_sep()
         add_wrap(f"Nota: {venta['nota']}", "Helvetica", fs_sm, "left", lh_sm)
 
+    if fiscal:
+        add_sep()
+        add_wrap(f"CAE: {fiscal['cae']}", "Helvetica-Bold", fs_sm, "center", lh_sm)
+        add_wrap(f"Vto. CAE: {fiscal['vto']}", "Helvetica", fs_sm, "center", lh_sm)
+        if fiscal["qr_url"]:
+            lado_qr = (22.0 if es_58 else 26.0) * mm
+            ops.append(("qr", fiscal["qr_url"], lado_qr + 3.0 * mm))
+
     add_sep()
     pie = config.get("ticket_pie") or ""
     if pie:
         add_wrap(pie, "Helvetica-Bold", fs_sm, "center", lh_sm + 0.5)
     add_wrap("Generado con GestorLocal", "Helvetica", fs_sm - 1.0, "center", lh_sm)
 
-    # Pasada 1: alto exacto
     margen_sup = 5.0 * mm
     margen_inf = 8.0 * mm
     alto_total = margen_sup + sum(op[-1] for op in ops) + margen_inf
 
-    # Pasada 2: dibujo
     c = canvas.Canvas(str(ruta), pagesize=(ancho, alto_total))
-    c.setTitle(f"Ticket #{venta['id']}")
+    c.setTitle(f"{fiscal['titulo'] if fiscal else 'Ticket'} {nro_comp}")
     y = alto_total - margen_sup
     for op in ops:
         tipo = op[0]
-        if tipo == "txt":
+        if tipo == "logo":
+            _, info_l, paso = op
+            lw, lh_logo = info_l[1], info_l[2]
+            _dibujar_logo(c, info_l, (ancho - lw) / 2.0, y - lh_logo)
+            y -= paso
+        elif tipo == "qr":
+            _, url_q, paso = op
+            lado = paso - 3.0 * mm
+            _dibujar_qr(c, url_q, (ancho - lado) / 2.0, y - lado - 1.0 * mm, lado)
+            y -= paso
+        elif tipo == "txt":
             _, ln, fuente, tam, align, paso = op
             c.setFont(fuente, tam)
             c.setFillColor(colors.black)
@@ -322,22 +588,27 @@ def _generar_ticket_termico(
     return Path(ruta)
 
 
-# ==================== COMPROBANTE INTERNO A4 ====================
+# ==================== COMPROBANTE A4 (INTERNO O FISCAL ARCA) ====================
 
 def _generar_comprobante_a4(venta: dict, config: dict, ruta: Path) -> Path:
     _exigir_reportlab()
-    simbolo = config.get("moneda", "$")
-    decimales = int(config.get("decimales", 0))
-    pw, ph = A4
+    pw, _ = A4
     mx = 16.0 * mm
     my = 16.0 * mm
     util = pw - 2 * mx
+    fiscal = _datos_fiscales(venta, config)
+    nro_comp = fiscal["nro_comp"] if fiscal else _nro_comprobante(venta["id"], config)
+    nombre_local = _pdf_txt(config.get("nombre_local") or "Mi Local")
+    leyenda_doc = (
+        f"ARCA (ex AFIP) · CAE: {fiscal['cae']} · Vto.: {fiscal['vto']}"
+        if fiscal else LEYENDA_NO_FACTURA
+    )
 
     def mon(v: float) -> str:
-        return _pdf_txt(formato_moneda(v, simbolo, decimales))
+        return _mon_cfg(v, config)
 
     c = canvas.Canvas(str(ruta), pagesize=A4)
-    c.setTitle(f"Comprobante #{venta['id']}")
+    c.setTitle(f"{fiscal['titulo'] if fiscal else 'Comprobante'} {nro_comp}")
 
     cols = [
         ("Cant.", 14.0 * mm, "center"),
@@ -348,107 +619,33 @@ def _generar_comprobante_a4(venta: dict, config: dict, ruta: Path) -> Path:
         ("Subtotal", util - 155.0 * mm, "right"),
     ]
 
-    def dibujar_encabezado_tabla(y_top: float) -> float:
-        alto_h = 7.5 * mm
-        c.setFillColor(colors.HexColor("#1E293B"))
-        c.rect(mx, y_top - alto_h, util, alto_h, stroke=0, fill=1)
-        c.setFillColor(colors.white)
-        c.setFont("Helvetica-Bold", 8.5)
-        cx = mx
-        for titulo, w, align in cols:
-            if align == "center":
-                c.drawCentredString(cx + w / 2.0, y_top - 5.2 * mm, titulo)
-            elif align == "right":
-                c.drawRightString(cx + w - 2.0 * mm, y_top - 5.2 * mm, titulo)
-            else:
-                c.drawString(cx + 2.0 * mm, y_top - 5.2 * mm, titulo)
-            cx += w
-        return y_top - alto_h
+    tit_box = f"{fiscal['titulo']} ({fiscal['cod']})" if fiscal else "COMPROBANTE INTERNO"
+    ley_box = (
+        "HOMOLOGACIÓN - SIN VALIDEZ FISCAL"
+        if (fiscal and fiscal["entorno"] == "homo")
+        else ("Comprobante electrónico autorizado" if fiscal else LEYENDA_NO_FACTURA)
+    )
+    y = _a4_dibujar_encabezado(
+        c,
+        config,
+        titulo_doc=tit_box,
+        numero_txt=f"N° {nro_comp}",
+        fecha_txt=f"Fecha: {_fmt_fecha(venta['fecha'])}",
+        leyenda=ley_box,
+        badge_alerta="VENTA ANULADA" if venta.get("anulada") else "",
+    )
+    y = _a4_dibujar_tabla_header(c, cols, y, mx, util)
 
-    def dibujar_pie_pagina(y_pos: float | None = None):
-        yp = y_pos or (my + 2.0 * mm)
-        pie = _pdf_txt(config.get("ticket_pie") or "")
-        c.setStrokeColor(colors.HexColor("#CBD5E1"))
-        c.setLineWidth(0.6)
-        c.line(mx, yp + 8.0 * mm, pw - mx, yp + 8.0 * mm)
-        c.setFillColor(colors.HexColor("#475569"))
-        if pie:
-            c.setFont("Helvetica-Bold", 8.5)
-            c.drawCentredString(pw / 2.0, yp + 3.5 * mm, pie)
-        c.setFont("Helvetica", 7.2)
-        c.drawCentredString(
-            pw / 2.0, yp - 0.5 * mm,
-            f"Comprobante interno no fiscal · Generado por GestorLocal el {datetime.now():%d/%m/%Y %H:%M}",
-        )
-
-    # Encabezado superior
-    y = ph - my
-    c.setFillColor(colors.HexColor("#0F172A"))
-    nombre_local = _pdf_txt(config.get("nombre_local") or "Mi Local")
-    fs_loc = _tamano_ajuste(nombre_local, "Helvetica-Bold", util * 0.56, 20.0, 12.0)
-    c.setFont("Helvetica-Bold", fs_loc)
-    c.drawString(mx, y - 6.0 * mm, nombre_local)
-
-    y_info = y - 12.0 * mm
-    c.setFillColor(colors.HexColor("#475569"))
-    c.setFont("Helvetica", 9.0)
-    for dato in (
-        config.get("local_direccion") or "",
-        f"Tel: {config['local_telefono']}" if config.get("local_telefono") else "",
-        f"CUIT: {config['local_cuit']}" if config.get("local_cuit") else "",
-    ):
-        txt = _pdf_txt(dato)
-        if txt:
-            c.drawString(mx, y_info, txt)
-            y_info -= 4.4 * mm
-
-    # Recuadro derecho del comprobante
-    box_w = 66.0 * mm
-    box_h = 26.0 * mm
-    bx = pw - mx - box_w
-    by = y - box_h
-    c.setFillColor(colors.HexColor("#F8FAFC"))
-    c.setStrokeColor(colors.HexColor("#CBD5E1"))
-    c.setLineWidth(0.8)
-    c.roundRect(bx, by, box_w, box_h, 2.5 * mm, stroke=1, fill=1)
-    c.setFillColor(colors.HexColor("#0F172A"))
-    c.setFont("Helvetica-Bold", 9.5)
-    c.drawCentredString(bx + box_w / 2.0, by + box_h - 6.0 * mm, "COMPROBANTE INTERNO")
-    c.setFont("Helvetica-Bold", 13.0)
-    c.drawCentredString(bx + box_w / 2.0, by + box_h - 12.0 * mm, f"N° {venta['id']:06d}")
-    c.setFillColor(colors.HexColor("#475569"))
-    c.setFont("Helvetica", 8.2)
-    c.drawCentredString(bx + box_w / 2.0, by + 8.5 * mm, f"Fecha: {_fmt_fecha(venta['fecha'])}")
-    c.setFont("Helvetica", 7.0)
-    c.drawCentredString(bx + box_w / 2.0, by + 3.8 * mm, "No válido como factura fiscal")
-
-    if venta.get("anulada"):
-        c.setFillColor(colors.HexColor("#DC2626"))
-        c.roundRect(bx, by - 8.0 * mm, box_w, 6.2 * mm, 1.5 * mm, stroke=0, fill=1)
-        c.setFillColor(colors.white)
-        c.setFont("Helvetica-Bold", 8.5)
-        c.drawCentredString(bx + box_w / 2.0, by - 6.2 * mm, "VENTA ANULADA")
-        y = min(y_info, by - 11.0 * mm)
-    else:
-        y = min(y_info, by) - 6.0 * mm
-
-    y = dibujar_encabezado_tabla(y)
-
-    # Filas de productos con paginación automática
     for idx, item in enumerate(venta.get("items") or []):
         nombre_ln = simpleSplit(_pdf_txt(item["nombre"]), "Helvetica", 8.6, cols[2][1] - 4.0 * mm) or [""]
         tiene_tag = (item.get("descuento_promo") or 0) > 0 and item.get("promo_etiqueta")
         if tiene_tag:
             nombre_ln.append(_pdf_txt(f"({item['promo_etiqueta']})"))
         alto_fila = max(7.2 * mm, (len(nombre_ln) * 3.8 + 3.4) * mm)
-        if y - alto_fila < my + 24.0 * mm:
-            dibujar_pie_pagina()
-            c.showPage()
-            y = ph - my
-            c.setFillColor(colors.HexColor("#0F172A"))
-            c.setFont("Helvetica-Bold", 10.0)
-            c.drawString(mx, y - 4.0 * mm, f"{nombre_local} — Comprobante #{venta['id']:06d} (cont.)")
-            y = dibujar_encabezado_tabla(y - 8.0 * mm)
+        if y - alto_fila < my + 34.0 * mm:
+            y = _a4_salto_pagina_tabla(
+                c, config, f"{nombre_local} — {tit_box} {nro_comp} (cont.)", cols, mx, util, leyenda=leyenda_doc
+            )
 
         if idx % 2 == 1:
             c.setFillColor(colors.HexColor("#F8FAFC"))
@@ -467,7 +664,6 @@ def _generar_comprobante_a4(venta: dict, config: dict, ruta: Path) -> Path:
         c.setFont("Helvetica", 7.8)
         c.drawString(cx + 2.0 * mm, y_mid, _pdf_txt(item["codigo"] or "-")[:14])
         cx += cols[1][1]
-        c.setFillColor(colors.HexColor("#0F172A"))
         y_tx = y - 4.7 * mm
         for n_i, ln in enumerate(nombre_ln):
             if tiene_tag and n_i == len(nombre_ln) - 1:
@@ -492,20 +688,18 @@ def _generar_comprobante_a4(venta: dict, config: dict, ruta: Path) -> Path:
         c.drawRightString(cx + cols[5][1] - 2.0 * mm, y_mid, mon(item["subtotal"]))
         y -= alto_fila
 
-    # Si no entra el bloque de resumen, saltar de hoja
-    if y - 62.0 * mm < my + 12.0 * mm:
-        dibujar_pie_pagina()
+    alto_footer = 76.0 * mm if fiscal else 62.0 * mm
+    if y - alto_footer < my + 12.0 * mm:
+        _a4_dibujar_pie(c, config, leyenda=leyenda_doc)
         c.showPage()
-        y = ph - my - 8.0 * mm
+        y = A4[1] - my - 8.0 * mm
     else:
         y -= 8.0 * mm
 
-    # Bloque inferior: izq = pagos + nota, der = totales
     izq_w = util * 0.54
     der_w = util * 0.42
     der_x = pw - mx - der_w
 
-    # Izquierda: formas de pago
     y_izq = y
     c.setFillColor(colors.HexColor("#0F172A"))
     c.setFont("Helvetica-Bold", 9.0)
@@ -552,7 +746,6 @@ def _generar_comprobante_a4(venta: dict, config: dict, ruta: Path) -> Path:
             c.drawString(mx + 2.0 * mm, y_izq - 2.8 * mm, ln)
             y_izq -= 4.0 * mm
 
-    # Derecha: totales
     lineas_tot = []
     if (venta.get("descuento_promos") or 0) > 0:
         lineas_tot.append(("Ahorro en promos", f"- {mon(venta['descuento_promos'])}", colors.HexColor("#15803D")))
@@ -593,7 +786,26 @@ def _generar_comprobante_a4(venta: dict, config: dict, ruta: Path) -> Path:
     c.drawString(der_x + 4.0 * mm, yt - 5.0 * mm, "TOTAL")
     c.drawRightString(der_x + der_w - 4.0 * mm, yt - 5.0 * mm, mon(venta["total"]))
 
-    dibujar_pie_pagina()
+    # Bloque QR fiscal ARCA arriba del pie
+    if fiscal:
+        y_qr = my + 14.0 * mm
+        if fiscal["qr_url"]:
+            _dibujar_qr(c, fiscal["qr_url"], mx, y_qr, 24.0 * mm)
+            qx_txt = mx + 28.0 * mm
+        else:
+            qx_txt = mx
+        c.setFillColor(colors.HexColor("#0F172A"))
+        c.setFont("Helvetica-Bold", 10.0)
+        c.drawString(qx_txt, y_qr + 18.0 * mm, "ARCA - Comprobante Autorizado")
+        c.setFont("Helvetica", 9.0)
+        c.drawString(qx_txt, y_qr + 12.0 * mm, f"CAE N°: {fiscal['cae']}")
+        c.drawString(qx_txt, y_qr + 7.0 * mm, f"Fecha de Vto. de CAE: {fiscal['vto']}")
+        if fiscal["entorno"] == "homo":
+            c.setFillColor(colors.HexColor("#B45309"))
+            c.setFont("Helvetica-Bold", 8.0)
+            c.drawString(qx_txt, y_qr + 2.0 * mm, "ENTORNO DE HOMOLOGACIÓN (SIN VALIDEZ FISCAL)")
+
+    _a4_dibujar_pie(c, config, leyenda=leyenda_doc)
     c.save()
     return Path(ruta)
 
@@ -601,7 +813,6 @@ def _generar_comprobante_a4(venta: dict, config: dict, ruta: Path) -> Path:
 def generar_ticket_pdf(
     venta: dict, config: dict, ruta: Path | None = None, formato: str = "80mm"
 ) -> Path:
-    """Genera un ticket térmico ('58mm' / '80mm') o un comprobante 'a4'."""
     _exigir_reportlab()
     fmt = (formato or "80mm").lower()
     if ruta is None:
@@ -615,7 +826,336 @@ def generar_ticket_pdf(
     return _generar_ticket_termico(venta, config, ruta, ancho_mm=80.0)
 
 
-# ==================== ETIQUETAS DE CÓDIGO DE BARRAS / QR ====================
+# ==================== PLANTILLA A4: ARQUEO Z / RECIBOS / PEDIDOS ====================
+
+def generar_arqueo_z_pdf(arqueo: dict, config: dict, ruta: Path | None = None) -> Path:
+    _exigir_reportlab()
+    pw, ph = A4
+    mx = 16.0 * mm
+    my = 16.0 * mm
+    util = pw - 2 * mx
+    aid = int(arqueo.get("id") or 0)
+    nro_comp = _nro_comprobante(aid, config)
+    if ruta is None:
+        ruta = carpeta_documentos("arqueos") / f"arqueo_z_{aid:06d}.pdf"
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+
+    def mon(v: float) -> str:
+        return _mon_cfg(v or 0.0, config)
+
+    c = canvas.Canvas(str(ruta), pagesize=A4)
+    c.setTitle(f"Arqueo Z {nro_comp}")
+
+    fecha_cierre = _fmt_fecha(arqueo.get("fecha_cierre") or "")
+    fecha_ap = _fmt_fecha(arqueo.get("fecha_apertura") or "")
+    y = _a4_dibujar_encabezado(
+        c, config, titulo_doc="ARQUEO DE CAJA (Z)", numero_txt=f"Z {nro_comp}",
+        fecha_txt=f"Cierre: {fecha_cierre}" if fecha_cierre else "",
+        leyenda=LEYENDA_NO_FACTURA,
+        subtitulo_izq=f"Apertura: {fecha_ap}" if fecha_ap else "",
+    )
+
+    col_w = (util - 6.0 * mm) / 2.0
+    col_der_x = mx + col_w + 6.0 * mm
+
+    def bloque_resumen(x: float, y_top: float, titulo: str, filas: list[tuple[str, str, bool]]) -> float:
+        h = (len(filas) * 6.0 + 11.0) * mm
+        c.setFillColor(colors.HexColor("#F8FAFC"))
+        c.setStrokeColor(colors.HexColor("#CBD5E1"))
+        c.setLineWidth(0.7)
+        c.roundRect(x, y_top - h, col_w, h, 2.0 * mm, stroke=1, fill=1)
+        c.setFillColor(colors.HexColor("#0F172A"))
+        c.setFont("Helvetica-Bold", 9.0)
+        c.drawString(x + 4.0 * mm, y_top - 5.5 * mm, _pdf_txt(titulo))
+        yy = y_top - 11.0 * mm
+        for etq, val, dest in filas:
+            c.setFillColor(colors.HexColor("#0F172A") if dest else colors.HexColor("#475569"))
+            c.setFont("Helvetica-Bold" if dest else "Helvetica", 8.8)
+            c.drawString(x + 4.0 * mm, yy, _pdf_txt(etq))
+            c.setFont("Helvetica-Bold", 9.0 if dest else 8.8)
+            c.drawRightString(x + col_w - 4.0 * mm, yy, _pdf_txt(val))
+            yy -= 6.0 * mm
+        return y_top - h
+
+    filas_ef = [
+        ("Fondo inicial", mon(arqueo.get("monto_inicial") or 0), False),
+        ("Ventas en efectivo", f"+ {mon(arqueo.get('ventas_efectivo') or 0)}", False),
+        ("Ingresos manuales", f"+ {mon(arqueo.get('ingresos_efectivo') or 0)}", False),
+        ("Retiros / egresos", f"- {mon(arqueo.get('retiros_efectivo') or 0)}", False),
+        ("Efectivo esperado", mon(arqueo.get("efectivo_esperado") or 0), True),
+        ("Efectivo contado", mon(arqueo.get("efectivo_contado") or 0), True),
+        ("Diferencia", mon(arqueo.get("diferencia") or 0), True),
+    ]
+    y_b1 = bloque_resumen(mx, y, "RESUMEN DE EFECTIVO", filas_ef)
+
+    por_medio = arqueo.get("por_medio") or {}
+    filas_medios = [
+        (m, f"{mon(d.get('total') or 0)} ({int(d.get('cantidad') or 0)})", False)
+        for m, d in sorted(por_medio.items(), key=lambda par: par[1].get("total") or 0, reverse=True)
+    ]
+    if not filas_medios:
+        filas_medios.append(("Sin ventas registradas", mon(0), False))
+    filas_medios.append(("Total ventas del turno", mon(arqueo.get("total_ventas") or 0), True))
+    y_b2 = bloque_resumen(col_der_x, y, "VENTAS POR MEDIO DE PAGO", filas_medios)
+    y = min(y_b1, y_b2) - 8.0 * mm
+
+    denominaciones = arqueo.get("denominaciones") or []
+    if denominaciones:
+        cols_den = [
+            ("Denominación", util * 0.45, "left"),
+            ("Cantidad", util * 0.25, "center"),
+            ("Subtotal", util * 0.30, "right"),
+        ]
+        y = _a4_dibujar_tabla_header(c, cols_den, y, mx, util)
+        for idx, den in enumerate(denominaciones):
+            alto_f = 6.8 * mm
+            if y - alto_f < my + 24.0 * mm:
+                y = _a4_salto_pagina_tabla(c, config, f"Arqueo Z {nro_comp} (cont.)", cols_den, mx, util)
+            if idx % 2 == 1:
+                c.setFillColor(colors.HexColor("#F8FAFC"))
+                c.rect(mx, y - alto_f, util, alto_f, stroke=0, fill=1)
+            c.setFillColor(colors.HexColor("#0F172A"))
+            c.setFont("Helvetica", 8.5)
+            ym = y - 4.5 * mm
+            c.drawString(mx + 2.0 * mm, ym, mon(den.get("valor") or 0))
+            c.drawCentredString(mx + cols_den[0][1] + cols_den[1][1] / 2.0, ym, str(den.get("cantidad") or 0))
+            c.setFont("Helvetica-Bold", 8.5)
+            c.drawRightString(pw - mx - 2.0 * mm, ym, mon(den.get("subtotal") or 0))
+            y -= alto_f
+        y -= 6.0 * mm
+
+    movimientos = arqueo.get("movimientos") or []
+    if movimientos:
+        cols_mov = [
+            ("Hora", 34.0 * mm, "left"),
+            ("Tipo", 24.0 * mm, "left"),
+            ("Descripción", util - 86.0 * mm, "left"),
+            ("Importe", 28.0 * mm, "right"),
+        ]
+        if y - 20.0 * mm < my + 20.0 * mm:
+            _a4_dibujar_pie(c, config)
+            c.showPage()
+            y = ph - my
+        y = _a4_dibujar_tabla_header(c, cols_mov, y, mx, util)
+        for idx, mv in enumerate(movimientos):
+            alto_f = 6.8 * mm
+            if y - alto_f < my + 20.0 * mm:
+                y = _a4_salto_pagina_tabla(c, config, f"Movimientos de caja {nro_comp} (cont.)", cols_mov, mx, util)
+            if idx % 2 == 1:
+                c.setFillColor(colors.HexColor("#F8FAFC"))
+                c.rect(mx, y - alto_f, util, alto_f, stroke=0, fill=1)
+            ym = y - 4.5 * mm
+            cx = mx
+            c.setFillColor(colors.HexColor("#475569"))
+            c.setFont("Helvetica", 8.0)
+            c.drawString(cx + 2.0 * mm, ym, _fmt_fecha(mv.get("fecha") or ""))
+            cx += cols_mov[0][1]
+            c.setFillColor(colors.HexColor("#0F172A"))
+            c.drawString(cx + 2.0 * mm, ym, _pdf_txt(mv.get("tipo") or "").capitalize())
+            cx += cols_mov[1][1]
+            c.drawString(cx + 2.0 * mm, ym, _pdf_txt(mv.get("motivo") or "-")[:56])
+            cx += cols_mov[2][1]
+            c.setFont("Helvetica-Bold", 8.3)
+            c.drawRightString(cx + cols_mov[3][1] - 2.0 * mm, ym, mon(mv.get("monto") or 0))
+            y -= alto_f
+        y -= 6.0 * mm
+
+    obs = _pdf_txt(arqueo.get("observaciones") or "")
+    if obs and y > my + 22.0 * mm:
+        c.setFillColor(colors.HexColor("#0F172A"))
+        c.setFont("Helvetica-Bold", 8.8)
+        c.drawString(mx, y, "OBSERVACIONES")
+        y -= 5.0 * mm
+        c.setFillColor(colors.HexColor("#475569"))
+        c.setFont("Helvetica", 8.4)
+        for ln in simpleSplit(obs, "Helvetica", 8.4, util):
+            c.drawString(mx, y, ln)
+            y -= 4.2 * mm
+
+    _a4_dibujar_pie(c, config)
+    c.save()
+    return Path(ruta)
+
+
+def generar_recibo_cc_pdf(recibo: dict, config: dict, ruta: Path | None = None) -> Path:
+    _exigir_reportlab()
+    pw, _ = A4
+    mx = 16.0 * mm
+    util = pw - 2 * mx
+    rid = int(recibo.get("id") or 0)
+    nro_comp = _nro_comprobante(rid, config)
+    if ruta is None:
+        ruta = carpeta_documentos("recibos") / f"recibo_cc_{rid:06d}.pdf"
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+
+    def mon(v: float) -> str:
+        return _mon_cfg(v or 0.0, config)
+
+    c = canvas.Canvas(str(ruta), pagesize=A4)
+    c.setTitle(f"Recibo {nro_comp}")
+
+    y = _a4_dibujar_encabezado(
+        c, config, titulo_doc="RECIBO DE PAGO", numero_txt=f"N° {nro_comp}",
+        fecha_txt=f"Fecha: {_fmt_fecha(recibo.get('fecha') or '')}", leyenda=LEYENDA_NO_FACTURA,
+    )
+
+    box_cli_h = 24.0 * mm
+    c.setFillColor(colors.HexColor("#F8FAFC"))
+    c.setStrokeColor(colors.HexColor("#CBD5E1"))
+    c.setLineWidth(0.7)
+    c.roundRect(mx, y - box_cli_h, util, box_cli_h, 2.0 * mm, stroke=1, fill=1)
+    c.setFillColor(colors.HexColor("#0F172A"))
+    c.setFont("Helvetica-Bold", 9.5)
+    c.drawString(mx + 5.0 * mm, y - 6.0 * mm, "RECIBIMOS DE:")
+    c.setFont("Helvetica-Bold", 11.5)
+    c.drawString(mx + 5.0 * mm, y - 12.0 * mm, _pdf_txt(recibo.get("cliente_nombre") or "Cliente"))
+    c.setFillColor(colors.HexColor("#475569"))
+    c.setFont("Helvetica", 8.8)
+    datos_cli = []
+    if recibo.get("cliente_documento"):
+        datos_cli.append(f"DNI/CUIT: {recibo['cliente_documento']}")
+    if recibo.get("cliente_telefono"):
+        datos_cli.append(f"Tel: {recibo['cliente_telefono']}")
+    if datos_cli:
+        c.drawString(mx + 5.0 * mm, y - 18.5 * mm, _pdf_txt("   ·   ".join(datos_cli)))
+    y -= box_cli_h + 8.0 * mm
+
+    box_pago_h = 38.0 * mm
+    c.setFillColor(colors.white)
+    c.setStrokeColor(colors.HexColor("#CBD5E1"))
+    c.roundRect(mx, y - box_pago_h, util, box_pago_h, 2.0 * mm, stroke=1, fill=1)
+    c.setFillColor(colors.HexColor("#475569"))
+    c.setFont("Helvetica", 9.2)
+    c.drawString(mx + 5.0 * mm, y - 7.5 * mm, f"Concepto: {_pdf_txt(recibo.get('concepto') or 'Abono a cuenta corriente')}")
+    c.drawString(mx + 5.0 * mm, y - 14.0 * mm, f"Medio de pago: {_pdf_txt(recibo.get('medio_pago') or 'Efectivo')}")
+    c.setFillColor(colors.HexColor("#0F172A"))
+    c.setFont("Helvetica-Bold", 10.0)
+    c.drawString(mx + 5.0 * mm, y - 24.5 * mm, "IMPORTE ABONADO:")
+    c.setFont("Helvetica-Bold", 16.0)
+    c.drawRightString(pw - mx - 5.0 * mm, y - 25.0 * mm, mon(recibo.get("monto") or 0))
+    c.setStrokeColor(colors.HexColor("#E2E8F0"))
+    c.line(mx + 4.0 * mm, y - 29.0 * mm, pw - mx - 4.0 * mm, y - 29.0 * mm)
+    c.setFillColor(colors.HexColor("#475569"))
+    c.setFont("Helvetica", 8.8)
+    c.drawString(mx + 5.0 * mm, y - 34.5 * mm, f"Saldo anterior: {mon(recibo.get('saldo_anterior') or 0)}")
+    c.setFont("Helvetica-Bold", 9.0)
+    c.setFillColor(colors.HexColor("#0F172A"))
+    c.drawRightString(pw - mx - 5.0 * mm, y - 34.5 * mm, f"Saldo actual: {mon(recibo.get('saldo_actual') or 0)}")
+    y -= box_pago_h + 8.0 * mm
+
+    if recibo.get("nota"):
+        c.setFillColor(colors.HexColor("#475569"))
+        c.setFont("Helvetica", 8.5)
+        for ln in simpleSplit(_pdf_txt(f"Nota: {recibo['nota']}"), "Helvetica", 8.5, util):
+            c.drawString(mx, y, ln)
+            y -= 4.2 * mm
+
+    _a4_dibujar_pie(c, config)
+    c.save()
+    return Path(ruta)
+
+
+def generar_pedido_reposicion_pdf(pedido: dict, config: dict, ruta: Path | None = None) -> Path:
+    _exigir_reportlab()
+    pw, _ = A4
+    mx = 16.0 * mm
+    my = 16.0 * mm
+    util = pw - 2 * mx
+    pid_doc = int(pedido.get("id") or 1)
+    nro_comp = _nro_comprobante(pid_doc, config)
+    if ruta is None:
+        ruta = carpeta_documentos("pedidos") / f"pedido_{datetime.now():%Y%m%d_%H%M%S}.pdf"
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+
+    def mon(v: float) -> str:
+        return _mon_cfg(v or 0.0, config)
+
+    c = canvas.Canvas(str(ruta), pagesize=A4)
+    c.setTitle(f"Pedido de reposición {nro_comp}")
+
+    prov_nom = pedido.get("proveedor_nombre") or ""
+    sub_izq = f"Proveedor: {prov_nom}" if prov_nom else "Pedido interno de reposición"
+    if pedido.get("proveedor_telefono"):
+        sub_izq += f" · Tel: {pedido['proveedor_telefono']}"
+
+    y = _a4_dibujar_encabezado(
+        c, config, titulo_doc="PEDIDO DE REPOSICIÓN", numero_txt=f"N° {nro_comp}",
+        fecha_txt=f"Fecha: {_fmt_fecha(pedido.get('fecha') or datetime.now().strftime('%Y-%m-%d %H:%M:%S'))}",
+        leyenda=LEYENDA_NO_FACTURA, subtitulo_izq=sub_izq,
+    )
+
+    cols = [
+        ("Código", 26.0 * mm, "left"),
+        ("Producto", 78.0 * mm, "left"),
+        ("Stock act.", 19.0 * mm, "center"),
+        ("Pedir", 16.0 * mm, "center"),
+        ("Costo u.", 19.0 * mm, "right"),
+        ("Subtotal", util - 158.0 * mm, "right"),
+    ]
+    y = _a4_dibujar_tabla_header(c, cols, y, mx, util)
+
+    total_est = 0.0
+    for idx, it in enumerate(pedido.get("items") or []):
+        nom_ln = simpleSplit(_pdf_txt(it.get("nombre") or ""), "Helvetica", 8.5, cols[1][1] - 4.0 * mm) or [""]
+        alto_f = max(7.0 * mm, (len(nom_ln) * 3.8 + 3.2) * mm)
+        if y - alto_f < my + 24.0 * mm:
+            y = _a4_salto_pagina_tabla(c, config, f"Pedido de reposición {nro_comp} (cont.)", cols, mx, util)
+        if idx % 2 == 1:
+            c.setFillColor(colors.HexColor("#F8FAFC"))
+            c.rect(mx, y - alto_f, util, alto_f, stroke=0, fill=1)
+        c.setStrokeColor(colors.HexColor("#E2E8F0"))
+        c.setLineWidth(0.4)
+        c.line(mx, y - alto_f, pw - mx, y - alto_f)
+
+        ym = y - 4.6 * mm
+        cx = mx
+        c.setFillColor(colors.HexColor("#475569"))
+        c.setFont("Helvetica", 7.8)
+        c.drawString(cx + 2.0 * mm, ym, _pdf_txt(it.get("codigo") or "-")[:14])
+        cx += cols[0][1]
+        c.setFillColor(colors.HexColor("#0F172A"))
+        c.setFont("Helvetica", 8.5)
+        ytx = ym
+        for ln in nom_ln:
+            c.drawString(cx + 2.0 * mm, ytx, ln)
+            ytx -= 3.7 * mm
+        cx += cols[1][1]
+        stk = it.get("stock")
+        c.drawCentredString(cx + cols[2][1] / 2.0, ym, "-" if stk is None else str(stk))
+        cx += cols[2][1]
+        cant = int(it.get("cantidad") or 0)
+        c.setFont("Helvetica-Bold", 8.5)
+        c.drawCentredString(cx + cols[3][1] / 2.0, ym, str(cant))
+        cx += cols[3][1]
+        costo_u = float(it.get("costo") or 0)
+        sub = costo_u * cant
+        total_est += sub
+        c.setFont("Helvetica", 8.4)
+        c.drawRightString(cx + cols[4][1] - 2.0 * mm, ym, mon(costo_u) if costo_u > 0 else "-")
+        cx += cols[4][1]
+        c.setFont("Helvetica-Bold", 8.5)
+        c.drawRightString(cx + cols[5][1] - 2.0 * mm, ym, mon(sub) if sub > 0 else "-")
+        y -= alto_f
+
+    y -= 8.0 * mm
+    c.setFillColor(colors.HexColor("#0F172A"))
+    c.setFont("Helvetica-Bold", 11.0)
+    c.drawRightString(pw - mx, y, f"TOTAL ESTIMADO:  {mon(total_est)}")
+
+    if pedido.get("nota"):
+        c.setFillColor(colors.HexColor("#475569"))
+        c.setFont("Helvetica", 8.5)
+        c.drawString(mx, y, _pdf_txt(f"Nota: {pedido['nota']}")[:70])
+
+    _a4_dibujar_pie(c, config)
+    c.save()
+    return Path(ruta)
+
+
+# ==================== ETIQUETAS Y CARTELES ====================
 
 def generar_etiquetas_pdf(
     items: list[tuple[dict, int]],
@@ -628,15 +1168,12 @@ def generar_etiquetas_pdf(
     borde_corte: bool = True,
     inicio_casillero: int = 1,
 ) -> Path:
-    """Genera plancha A4 de etiquetas adhesivas con Code 128, QR o solo texto."""
     _exigir_reportlab()
     if not items:
         raise ValueError("Seleccioná al menos un producto")
     simbolo = config.get("moneda", "$")
     decimales = int(config.get("decimales", 0))
-    _, cols, rows, cw_mm, ch_mm, gx_mm, gy_mm = PRESETS_ETIQUETAS.get(
-        preset, PRESETS_ETIQUETAS["mediana"]
-    )
+    _, cols, rows, cw_mm, ch_mm, gx_mm, gy_mm = PRESETS_ETIQUETAS.get(preset, PRESETS_ETIQUETAS["mediana"])
     pw, ph = A4
     cw, ch = cw_mm * mm, ch_mm * mm
     gx, gy = gx_mm * mm, gy_mm * mm
@@ -700,9 +1237,7 @@ def generar_etiquetas_pdf(
             area_h = max(8.0 * mm, y_top - y_bot)
             lado = min(area_h, max_w * (0.46 if (mostrar_precio or mostrar_codigo) else 0.90))
             if not mostrar_precio and not mostrar_codigo:
-                qx = cx + (cw - lado) / 2.0
-                qy = y_bot + (area_h - lado) / 2.0
-                _dibujar_qr(c, cod_val, qx, qy, lado)
+                _dibujar_qr(c, cod_val, cx + (cw - lado) / 2.0, y_bot + (area_h - lado) / 2.0, lado)
             else:
                 qx = cx + pad
                 qy = y_bot + (area_h - lado) / 2.0
@@ -737,7 +1272,6 @@ def generar_etiquetas_pdf(
                 c.setFont("Helvetica", 7.2 if preset == "pequena" else 8.8)
                 c.drawCentredString(cx + cw / 2.0, yc - (4.0 * mm if mostrar_precio else 1.5 * mm), _pdf_txt(cod_val)[:24])
         else:
-            # Code 128
             if mostrar_precio:
                 fs_p = _tamano_ajuste(precio_txt, "Helvetica-Bold", max_w, 9.5 if preset == "pequena" else (12.0 if preset == "mediana" else 17.0), 7.5)
                 c.setFillColor(colors.black)
@@ -758,8 +1292,6 @@ def generar_etiquetas_pdf(
     return Path(ruta)
 
 
-# ==================== CARTELES DE GÓNDOLA / PRECIOS ====================
-
 def generar_carteles_pdf(
     productos: list[dict],
     promos_mapa: dict[int, list[dict]],
@@ -772,15 +1304,12 @@ def generar_carteles_pdf(
     mostrar_fecha: bool = True,
     titulo_banner: str = "",
 ) -> Path:
-    """Genera carteles de góndola / oferta imprimibles en hoja A4."""
     _exigir_reportlab()
     if not productos:
         raise ValueError("Seleccioná al menos un producto")
     simbolo = config.get("moneda", "$")
     decimales = int(config.get("decimales", 0))
-    _, cols, rows, cw_mm, ch_mm, gx_mm, gy_mm = PRESETS_CARTELES.get(
-        preset, PRESETS_CARTELES["gondola"]
-    )
+    _, cols, rows, cw_mm, ch_mm, gx_mm, gy_mm = PRESETS_CARTELES.get(preset, PRESETS_CARTELES["gondola"])
     pw, ph = A4
     cw, ch = cw_mm * mm, ch_mm * mm
     gx, gy = gx_mm * mm, gy_mm * mm
@@ -807,14 +1336,10 @@ def generar_carteles_pdf(
         cy = ph - my - (fila + 1) * ch - fila * gy
 
         promos_p = promos_mapa.get(prod["id"], []) if mostrar_promo else []
-        promo_txts = [
-            _pdf_txt(etiqueta_promo(pr, simbolo, decimales))
-            for pr in promos_p[:2]
-        ]
+        promo_txts = [_pdf_txt(etiqueta_promo(pr, simbolo, decimales)) for pr in promos_p[:2]]
         tiene_promo = bool(promo_txts)
         color_acento = colors.HexColor("#DC2626") if tiene_promo else colors.HexColor("#1E3A8A")
 
-        # Marco
         c.setFillColor(colors.white)
         c.setStrokeColor(color_acento)
         c.setLineWidth(1.6 if preset == "gondola" else 2.5)
@@ -826,10 +1351,8 @@ def generar_carteles_pdf(
             "PROMOCIÓN" if tiene_promo else (_pdf_txt(prod.get("categoria")) or _pdf_txt(config.get("nombre_local") or "PRECIO"))
         )
 
-        # Banda superior
         c.setFillColor(color_acento)
         c.roundRect(cx, cy + ch - banner_h, cw, banner_h, 2.5 * mm, stroke=0, fill=1)
-        # Rectángulo inferior de la banda para esquinas rectas abajo
         c.rect(cx, cy + ch - banner_h, cw, banner_h * 0.45, stroke=0, fill=1)
         c.setFillColor(colors.white)
         fs_ban = _tamano_ajuste(
@@ -837,24 +1360,16 @@ def generar_carteles_pdf(
             10.5 if preset == "gondola" else (24.0 if preset == "oferta" else 36.0), 8.0,
         )
         c.setFont("Helvetica-Bold", fs_ban)
-        c.drawCentredString(
-            cx + cw / 2.0,
-            cy + ch - banner_h / 2.0 - fs_ban * 0.34,
-            txt_banner.upper(),
-        )
+        c.drawCentredString(cx + cw / 2.0, cy + ch - banner_h / 2.0 - fs_ban * 0.34, txt_banner.upper())
 
         y_top = cy + ch - banner_h - (3.5 if preset == "gondola" else 7.0) * mm
         y_bot = cy + pad
 
-        # Pie del cartel (SKU/fecha + QR opcional)
         pie_h = (13.0 if (mostrar_codigo_barras and preset == "gondola") else (10.0 if preset == "gondola" else 22.0)) * mm
         if mostrar_codigo_barras:
             lado_qr = min(pie_h, 12.5 * mm if preset == "gondola" else (20.0 * mm if preset == "oferta" else 28.0 * mm))
             cod_val, _ = _valor_codigo(prod)
             _dibujar_qr(c, cod_val, cx + cw - pad - lado_qr, y_bot, lado_qr)
-            info_max_w = cw - 2 * pad - lado_qr - 4.0 * mm
-        else:
-            info_max_w = cw - 2 * pad
 
         partes_pie = []
         if mostrar_sku and prod.get("codigo"):
@@ -869,7 +1384,6 @@ def generar_carteles_pdf(
 
         y_lim_inf = y_bot + (pie_h + 2.0 * mm if (mostrar_codigo_barras or partes_pie) else 1.0 * mm)
 
-        # Nombre del producto
         nombre = _pdf_txt(prod["nombre"])
         fs_nom_max = 12.0 if preset == "gondola" else (25.0 if preset == "oferta" else 38.0)
         lineas_nom = (simpleSplit(nombre, "Helvetica-Bold", fs_nom_max, cw - 2 * pad) or [nombre])[:2]
@@ -884,7 +1398,6 @@ def generar_carteles_pdf(
             c.drawCentredString(cx + cw / 2.0, y_top - fs_nom * 0.9, ln)
             y_top -= fs_nom * 1.18
 
-        # Caja promo (si aplica)
         if tiene_promo:
             pr_txt = "  |  ".join(promo_txts)
             ph_box = (6.8 if preset == "gondola" else (12.0 if preset == "oferta" else 18.0)) * mm
@@ -902,7 +1415,6 @@ def generar_carteles_pdf(
             c.drawCentredString(cx + cw / 2.0, y_pr + ph_box / 2.0 - fs_pr * 0.34, pr_txt)
             y_lim_inf = y_pr + ph_box + 2.0 * mm
 
-        # Precio gigante centrado en el espacio libre restante
         precio_txt = _pdf_txt(formato_moneda(prod["precio"], simbolo, decimales))
         fs_p_max = 31.0 if preset == "gondola" else (64.0 if preset == "oferta" else 98.0)
         fs_p = _tamano_ajuste(precio_txt, "Helvetica-Bold", cw - 2 * pad, fs_p_max, 14.0)

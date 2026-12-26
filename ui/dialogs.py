@@ -1,9 +1,22 @@
 """Ventanas: edición de producto, actualización de stock y ajuste masivo de precios."""
+from tkinter import TclError
+
 import customtkinter as ctk
 
 from ui.form import ProductForm
 from ui.widgets import Modal, Tabla, button, confirm, entry, label, option_menu, toast
 from utils import formato_moneda, parse_entero, parse_numero, redondear
+
+
+def _recuperar_grab(win):
+    if getattr(win, "_cerrado", False):
+        return
+    try:
+        if win.winfo_exists():
+            win.lift()
+            win.grab_set()
+    except TclError:
+        pass
 
 
 class ProductDialog(Modal):
@@ -28,6 +41,8 @@ class ProductDialog(Modal):
             self.bind(tecla, lambda _e: self.guardar())
 
     def al_mostrar(self):
+        if self._cerrado:
+            return
         self.focus_force()
         self.form.focus_name()
 
@@ -50,7 +65,13 @@ class StockDialog(Modal):
     def __init__(self, app, pid, al_guardar):
         super().__init__(app, "Actualizar disponibilidad")
         self.app, self.pid, self.al_guardar = app, pid, al_guardar
+        self._invalido = False
         p = app.db.producto(pid)
+        if p is None:
+            self._invalido = True
+            toast(app, "El producto ya no existe", "error")
+            self.after(0, self.destroy)
+            return
         label(self, p["nombre"], size=17, bold=True, wraplength=420).pack(anchor="w", padx=24, pady=(20, 8))
         label(self, "Cantidad actual en el local", muted=True).pack(anchor="w", padx=24)
         self.cantidad = entry(self, "Ej.: 24", width=420)
@@ -68,6 +89,8 @@ class StockDialog(Modal):
         self.bind("<KP_Enter>", lambda _e: self.guardar())
 
     def al_mostrar(self):
+        if self._invalido or self._cerrado:
+            return
         self.focus_force()
         self.cantidad.focus_set()
         self.cantidad.select_range(0, "end")
@@ -81,7 +104,11 @@ class StockDialog(Modal):
         self._aplicar({"stock": cantidad, "disponible": 1}, "Actualización de stock")
 
     def _aplicar(self, cambios, motivo: str = "Actualización de disponibilidad"):
-        self.app.db.actualizar(self.pid, cambios, motivo=motivo)
+        try:
+            self.app.db.actualizar(self.pid, cambios, motivo=motivo)
+        except ValueError as err:
+            toast(self, str(err), "error")
+            return
         self.destroy()
         toast(self.app, "Disponibilidad actualizada")
         self.al_guardar()
@@ -116,8 +143,11 @@ class PriceDialog(Modal):
         button(botones, "Aplicar cambios", self.aplicar).pack(side="right")
         button(botones, "Cancelar", self.destroy, "ghost").pack(side="right", padx=10)
         self.bind("<Return>", lambda _e: self.previsualizar())
+        self.bind("<KP_Enter>", lambda _e: self.previsualizar())
 
     def al_mostrar(self):
+        if self._cerrado:
+            return
         self.focus_force()
         self.porcentaje.focus_set()
 
@@ -125,12 +155,15 @@ class PriceDialog(Modal):
         return self.porcentaje.get(), self.categoria.get(), self.redondeo.get()
 
     def previsualizar(self):
+        raw = self.porcentaje.get().strip().replace("%", "").replace(" ", "")
         try:
-            pct = parse_numero(self.porcentaje.get().replace("%", "").replace("+", ""))
+            if not raw or any(doble in raw for doble in ("++", "--", "+-", "-+")):
+                raise ValueError
+            pct = parse_numero(raw)
             if pct <= -100 or pct == 0:
                 raise ValueError
         except ValueError:
-            toast(self, "Escribí un porcentaje distinto de 0 y mayor que -100", "error")
+            toast(self, "Escribí un porcentaje válido distinto de 0 y mayor que -100", "error")
             return
         db = self.app.db
         simbolo, decimales = db.ajuste("moneda"), int(db.ajuste("decimales"))
@@ -157,10 +190,19 @@ class PriceDialog(Modal):
             self.previsualizar()
             toast(self, "Revisá la vista previa y volvé a tocar Aplicar", "error")
             return
-        if not confirm(self, "Confirmar cambio de precios",
-                       f"Se cambiará el precio de {len(self.cambios)} productos.\n"
-                       "Antes se guarda una copia de seguridad.", "Aplicar"):
-            self.grab_set()
+        ceros = sum(1 for _, nuevo in self.cambios if nuevo <= 0)
+        aviso_cero = (
+            f"\n\n⚠ Atención: {ceros} producto(s) quedarían con precio $ 0 por el redondeo/descuento."
+            if ceros > 0 else ""
+        )
+        if not confirm(
+            self,
+            "Confirmar cambio de precios",
+            f"Se cambiará el precio de {len(self.cambios)} productos.\n"
+            f"Antes se guarda una copia de seguridad.{aviso_cero}",
+            "Aplicar",
+        ):
+            _recuperar_grab(self)
             return
         self.app.db.crear_copia("antes_de_precios")
         self.app.db.aplicar_precios(

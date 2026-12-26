@@ -1,6 +1,7 @@
 """Excel, CSV y pegado masivo."""
 import csv
 import io
+import math
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
@@ -38,8 +39,8 @@ def filas_exportacion(db: Database) -> list[list]:
     for p in db.productos():
         fila = [p[campo] for _, campo in COLUMNAS]
         if not p["costo"]:
-            fila[4] = None  # que en CSV/Excel se vea vacío, no "0"
-        fila[7] = "Sí" if p["disponible"] else "No"  # antes era 6; se corrió por 'costo'
+            fila[4] = None
+        fila[7] = "Sí" if p["disponible"] else "No"
         fila.append(NOMBRES_ESTADO[estado(p, umbral)])
         filas.append(fila)
     return filas
@@ -47,6 +48,8 @@ def filas_exportacion(db: Database) -> list[list]:
 
 def _guardar_xlsx(ruta: Path, encabezados: list[str], filas: list[list],
                   ayuda: list[str] | None = None) -> None:
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
     libro = Workbook()
     hoja = libro.active
     hoja.title = "Productos"
@@ -60,7 +63,7 @@ def _guardar_xlsx(ruta: Path, encabezados: list[str], filas: list[list],
     for fila in hoja.iter_rows(min_row=2):
         for celda in fila:
             if isinstance(celda.value, str):
-                celda.data_type = "s"  # un nombre que empiece con "=" no es una fórmula
+                celda.data_type = "s"
         fila[3].number_format = "#,##0.00"
         fila[4].number_format = "#,##0.00"
     for letra, ancho in zip("ABCDEFGHIJ", (14, 38, 18, 14, 14, 10, 14, 12, 34, 14)):
@@ -72,18 +75,31 @@ def _guardar_xlsx(ruta: Path, encabezados: list[str], filas: list[list],
         for linea in ayuda:
             instrucciones.append([linea])
         instrucciones.column_dimensions["A"].width = 90
-    libro.save(ruta)
+    temporal = ruta.with_name(f"{ruta.name}.part")
+    try:
+        libro.save(temporal)
+        temporal.replace(ruta)
+    except Exception:
+        temporal.unlink(missing_ok=True)
+        raise
 
 
 def _guardar_csv(ruta: Path, encabezados: list[str], filas: list[list]) -> None:
-    # ';' y BOM: así Excel en español lo abre en columnas y con acentos correctos.
-    with open(ruta, "w", newline="", encoding="utf-8-sig") as archivo:
-        escritor = csv.writer(archivo, delimiter=";")
-        escritor.writerow(encabezados)
-        for fila in filas:
-            escritor.writerow(
-                [numero_a_texto(v) if isinstance(v, float) else ("" if v is None else v) for v in fila]
-            )
+    ruta = Path(ruta)
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    temporal = ruta.with_name(f"{ruta.name}.part")
+    try:
+        with open(temporal, "w", newline="", encoding="utf-8-sig") as archivo:
+            escritor = csv.writer(archivo, delimiter=";")
+            escritor.writerow(encabezados)
+            for fila in filas:
+                escritor.writerow(
+                    [numero_a_texto(v) if isinstance(v, float) else ("" if v is None else v) for v in fila]
+                )
+        temporal.replace(ruta)
+    except Exception:
+        temporal.unlink(missing_ok=True)
+        raise
 
 
 def exportar(db: Database, ruta: Path) -> None:
@@ -152,13 +168,15 @@ def _convertir(datos: dict, simbolo: str) -> dict:
                 valor = int(valor)
             salida[campo] = str(valor).strip()
     if "precio" in salida:
-        salida["precio"] = parse_numero(salida["precio"], simbolo)
-        if salida["precio"] < 0:
+        precio = parse_numero(salida["precio"], simbolo)
+        if not math.isfinite(precio) or precio < 0:
             raise ValueError("El precio no puede ser negativo")
+        salida["precio"] = precio
     if "costo" in salida:
-        salida["costo"] = parse_numero(salida["costo"], simbolo) if str(salida["costo"]).strip() else 0
-        if salida["costo"] < 0:
+        costo = parse_numero(salida["costo"], simbolo) if str(salida["costo"]).strip() else 0.0
+        if not math.isfinite(costo) or costo < 0:
             raise ValueError("El costo no puede ser negativo")
+        salida["costo"] = costo
     for campo in ("stock", "stock_min"):
         if campo in salida:
             salida[campo] = parse_entero(salida[campo])
@@ -178,7 +196,9 @@ def planificar(db: Database, filas: list[tuple[int, dict]]):
             por_codigo[p["codigo"].casefold()] = p
         por_nombre.setdefault(normalizar(p["nombre"]), []).append(p)
 
-    nuevos, cambios, errores, vistos = [], [], [], set()
+    nuevos, cambios, errores = [], [], []
+    vistos: set[tuple[str, str]] = set()
+    vistos_ids: set[int] = set()
     for numero, crudo in filas:
         try:
             datos = _convertir(crudo, db.ajuste("moneda"))
@@ -197,7 +217,11 @@ def planificar(db: Database, filas: list[tuple[int, dict]]):
                     raise ValueError("Hay varios productos con ese nombre: agregá el código")
                 existente = iguales[0] if iguales else None
             if existente:
-                cambios.append((existente["id"], datos))
+                pid_ex = int(existente["id"])
+                if pid_ex in vistos_ids:
+                    raise ValueError("Este producto ya está siendo actualizado por otra fila del archivo")
+                vistos_ids.add(pid_ex)
+                cambios.append((pid_ex, datos))
             elif "precio" not in datos:
                 raise ValueError("Falta el precio")
             else:
@@ -230,10 +254,11 @@ def parsear_pegado(texto: str, simbolo: str = "$") -> list[dict]:
                 raise ValueError("Falta el nombre")
             if not precio:
                 raise ValueError("Falta el precio")
-            datos = {"nombre": nombre, "precio": parse_numero(precio, simbolo),
-                     "stock": None, "categoria": categoria, "disponible": 1}
-            if datos["precio"] < 0:
+            precio_val = parse_numero(precio, simbolo)
+            if not math.isfinite(precio_val) or precio_val < 0:
                 raise ValueError("El precio no puede ser negativo")
+            datos = {"nombre": nombre, "precio": precio_val,
+                     "stock": None, "categoria": categoria, "disponible": 1}
             if normalizar(stock) in ("si", "no"):
                 datos["disponible"] = int(normalizar(stock) == "si")
             elif stock:

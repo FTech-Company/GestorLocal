@@ -4,15 +4,18 @@ import math
 import customtkinter as ctk
 
 from ui import theme as T
-from ui.widgets import entry, label
-from utils import formato_moneda, numero_a_texto, parse_entero, parse_numero, redondear
+from ui.widgets import entry, label, option_menu
+from utils import formato_moneda, numero_a_texto, parse_entero, parse_numero, recortar, redondear
 
 
 class ProductForm(ctk.CTkFrame):
+    SIN_PROVEEDOR = "(Sin proveedor)"
+
     def __init__(self, master, app):
         super().__init__(master, fg_color="transparent")
         self.app = app
         self._recalculando = False
+        self._mapa_proveedores: dict[str, int] = {}
         self.grid_columnconfigure((0, 1), weight=1, uniform="col")
 
         self.nombre = self._campo("Nombre", entry(self, "Ej.: Yerba mate 1 kg", height=46,
@@ -34,7 +37,13 @@ class ProductForm(ctk.CTkFrame):
         self.disponible = ctk.CTkSwitch(self, text="Disponible", font=T.font(14),
                                         text_color=T.TEXT, progress_color=T.ACCENT)
         self._campo("¿Está a la venta?", self.disponible, 5, 0)
-        self.nota = self._campo("Nota (opcional)", entry(self, "Proveedor, ubicación..."), 5, 1)
+        self.proveedor = self._campo(
+            "Proveedor (opcional)",
+            option_menu(self, [self.SIN_PROVEEDOR], width=240, height=38),
+            5, 1,
+        )
+        self.nota = self._campo("Nota (opcional)", entry(self, "Ubicación, marca, observaciones..."), 6, 0, span=2)
+        self._cargar_proveedores()
         self.clear()
 
         for campo in (self.precio, self.costo, self.margen_pct):
@@ -47,10 +56,34 @@ class ProductForm(ctk.CTkFrame):
         widget.grid(row=fila * 2 + 1, column=columna, columnspan=span, sticky="ew", padx=8)
         return widget
 
+    def _cargar_proveedores(self, seleccionar_id: int | None = None):
+        actual_id = seleccionar_id
+        if actual_id is None and hasattr(self, "proveedor"):
+            actual_id = self._mapa_proveedores.get(self.proveedor.get())
+        self._mapa_proveedores = {}
+        opciones = [self.SIN_PROVEEDOR]
+        etq_sel = self.SIN_PROVEEDOR
+        try:
+            provs = self.app.db.proveedores() if hasattr(self.app.db, "proveedores") else []
+        except Exception:
+            provs = []
+        for pr in provs:
+            base = recortar(pr["nombre"], 28)
+            etq = base
+            if etq in self._mapa_proveedores:
+                etq = f"{base} [#{pr['id']}]"
+            self._mapa_proveedores[etq] = int(pr["id"])
+            opciones.append(etq)
+            if actual_id is not None and int(pr["id"]) == int(actual_id):
+                etq_sel = etq
+        self.proveedor.configure(values=opciones)
+        self.proveedor.set(etq_sel)
+
     def set_categories(self, categorias):
         actual = self.categoria.get()
         self.categoria.configure(values=categorias or [""])
         self.categoria.set(actual)
+        self._cargar_proveedores()
 
     @staticmethod
     def _poner(campo, texto):
@@ -64,6 +97,7 @@ class ProductForm(ctk.CTkFrame):
             self._poner(campo, "")
         if not conservar_categoria:
             self.categoria.set("")
+        self.proveedor.set(self.SIN_PROVEEDOR)
         self.disponible.select()
         self._actualizar_margen()
 
@@ -77,6 +111,7 @@ class ProductForm(ctk.CTkFrame):
         self._poner(self.stock_min, "" if p["stock_min"] is None else str(p["stock_min"]))
         self._poner(self.codigo, p["codigo"])
         self._poner(self.nota, p["nota"])
+        self._cargar_proveedores(seleccionar_id=p.get("proveedor_id"))
         self.disponible.select() if p["disponible"] else self.disponible.deselect()
         self._actualizar_margen()
 
@@ -111,6 +146,7 @@ class ProductForm(ctk.CTkFrame):
             "codigo": self.codigo.get().strip(),
             "nota": self.nota.get().strip(),
             "disponible": self.disponible.get(),
+            "proveedor_id": self._mapa_proveedores.get(self.proveedor.get()),
         }
 
     def focus_name(self):

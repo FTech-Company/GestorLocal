@@ -29,12 +29,8 @@ class PromosDialog(Modal):
 
         cabecera = ctk.CTkFrame(self, fg_color="transparent")
         cabecera.pack(fill="x", padx=20, pady=(16, 6))
-        titulo = "Promos y precio por cantidad"
-        if producto_id is not None:
-            p = app.db.producto(producto_id)
-            if p:
-                titulo = f"Promos — {recortar(p['nombre'], 38)}"
-        label(cabecera, titulo, size=18, bold=True).pack(side="left")
+        self.lbl_titulo = label(cabecera, "Promos y precio por cantidad", size=18, bold=True)
+        self.lbl_titulo.pack(side="left")
 
         if producto_id is not None:
             self.ver_todas = ctk.CTkCheckBox(
@@ -56,7 +52,7 @@ class PromosDialog(Modal):
         fila1.pack(fill="x", pady=(0, 8))
         label(fila1, "Producto:", size=12, muted=True).pack(side="left", padx=(0, 6))
         self.sel_prod = option_menu(
-            fila1, ["—"], lambda _v: self._actualizar_ejemplo(), width=290
+            fila1, ["—"], lambda _v: self._al_cambiar_producto(), width=290
         )
         self.sel_prod.pack(side="left", padx=(0, 12))
         label(fila1, "Nombre (opcional):", size=12, muted=True).pack(side="left", padx=(0, 6))
@@ -106,6 +102,7 @@ class PromosDialog(Modal):
         button(pie, "Cerrar  (Esc)", self.destroy, "ghost").pack(side="right")
 
         self._cargar_productos(producto_id)
+        self._actualizar_titulo()
         self._cambiar_tipo()
         self._cargar_tabla()
 
@@ -132,6 +129,21 @@ class PromosDialog(Modal):
 
     def _pid_seleccionado(self) -> int | None:
         return self._productos_mapa.get(self.sel_prod.get())
+
+    def _actualizar_titulo(self):
+        if self._filtro_pid is not None:
+            p = self._productos_obj.get(self._filtro_pid) or self.app.db.producto(self._filtro_pid)
+            if p:
+                self.lbl_titulo.configure(text=f"Promos — {recortar(p['nombre'], 38)}")
+                return
+        self.lbl_titulo.configure(text="Promos y precio por cantidad")
+
+    def _al_cambiar_producto(self):
+        if self._filtro_pid is not None or (self.ver_todas is not None and not self.ver_todas.get()):
+            self._filtro_pid = self._pid_seleccionado()
+            self._actualizar_titulo()
+            self._cargar_tabla()
+        self._actualizar_ejemplo()
 
     def _cambiar_tipo(self):
         cod = TIPOS_UI[self.tipo.get()]
