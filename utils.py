@@ -14,7 +14,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
 APP_NAME = "GestorLocal"
-APP_VERSION = "3"
+APP_VERSION = "3.0.0"
 GITHUB_REPO = "FTech-Company/GestorLocal"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"
 DB_NAME = "gestor.db"
